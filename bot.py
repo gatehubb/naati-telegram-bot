@@ -1,881 +1,738 @@
+# -*- coding: utf-8 -*-
+"""
+╔══════════════════════════════════════════════════════════════════╗
+║  ربات پایش ظرفیت آزمون NAATI CCL (فارسی)  |  تک‌فایل ماژولار        ║
+╚══════════════════════════════════════════════════════════════════╝
+
+فهرست بخش‌ها (برای پیدا کردن سریع کد: Ctrl+F و جستجوی "[SECTION n]")
+
+ [SECTION 1]  ایمپورت‌ها
+ [SECTION 2]  تنظیمات و متغیرهای محیطی
+ [SECTION 3]  آبجکت‌های اصلی (bot, dp, مرورگر مشترک)
+ [SECTION 4]  وب‌سرور Flask (فقط health check)
+ [SECTION 5]  ابزار تاریخ: سیدنی ← تهران و تاریخ شمسی
+ [SECTION 6]  دیتابیس (پایش‌ها و شمارش خطا)
+ [SECTION 7]  اسکرپر NAATI (Playwright)
+ [SECTION 8]  متن‌ها و کیبوردها
+ [SECTION 9]  هندلرهای کاربر
+ [SECTION 10] موتور پایش دوره‌ای
+ [SECTION 11] هندلر خطای عمومی
+ [SECTION 12] نقطه شروع برنامه
+"""
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 1] ایمپورت‌ها
+# ══════════════════════════════════════════════════════════════════
 import asyncio
 import html
+import json
 import logging
 import os
 import re
 import sqlite3
-import subprocess
-import sys
 import threading
 import time
+from contextlib import closing
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import jdatetime
 from flask import Flask
+from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
-from telegram import (
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardMarkup,
-    Update,
-)
-from telegram.ext import (
-    ApplicationBuilder,
-    CallbackQueryHandler,
-    CommandHandler,
-    ContextTypes,
-    ConversationHandler,
-    MessageHandler,
-    filters,
+    Message,
 )
 
-# ==================== تنظیمات لاگینگ ====================
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-# ==================== تنظیمات متغیرهای محیطی ====================
-TELEGRAM_TOKEN = os.environ.get(
-    "BOT_TOKEN", "8708901411:AAFMxrPf-imYHkuHhKA4Mg5ss-WrTQ78f_I"
-).strip()
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "2377451").strip()
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 2] تنظیمات و متغیرهای محیطی
+#   همه‌ی موارد محرمانه فقط از Environment Variable خوانده می‌شوند.
+# ══════════════════════════════════════════════════════════════════
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+DB_PATH = os.environ.get("DB_PATH", "monitors.db")
+PORT = int(os.environ.get("PORT", "10000"))
+CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "300"))  # ثانیه بین هر چرخه‌ی پایش
 
-DB_PATH = "monitors.db"
-USER_TEMP_SELECTIONS = {}
+NAATI_URL = "https://www.naati.com.au/test-date/"
+TEST_LABEL = "Credentialed Community Language Test"
+LANGUAGE_LABEL = "Persian"
+SCRAPE_TIMEOUT_MS = 45_000
 
-# متن استاندارد منوی اصلی
-MAIN_MENU_TEXT = (
-    "🤖 <b>دستیار هوشمند پایش آزمون NAATI CCL</b>\n\n"
-    "<b>امکانات ربات:</b>\n"
-    "• دریافت زنده تاریخ‌های فعال آزمون فارسی\n"
-    "• پایش یک تاریخ خاص همراه با اعلام تاریخ‌های جدید\n"
-    "• پایش همزمان چندین تاریخ (تا ۴ تاریخ)\n"
-    "• پایش اتوماتیک و ارسال آنی هشدار تغییر ظرفیت\n\n"
-    "جهت شروع، روی دکمه استخراج و انتخاب تاریخ کلیک کنید:"
-)
+MAX_WATCHED_DATES = 4      # حداکثر تعداد تاریخ در پایش چندتایی
+MAX_LIST_ITEMS = 30        # حداکثر تعداد تاریخ‌هایی که نمایش داده می‌شوند
+ERROR_LIMIT = 7            # تعداد خطای متوالی برای لغو خودکار پایش
+ERROR_WINDOW = 3600        # بازه‌ی شمارش خطا (ثانیه)
+SESSION_TTL = 900          # مدت اعتبار لیست انتخاب کاربر (ثانیه)
 
+if not BOT_TOKEN:
+    raise RuntimeError("Environment variable BOT_TOKEN is not set")
 
-# ==================== توابع تبدیل زمان و تاریخ شمسی ====================
-def gregorian_to_jalali(gy, gm, gd):
-    g_days_in_month = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    j_days_in_month = [31, 31, 31, 31, 31, 31, 30, 30, 30, 30, 30, 29]
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 3] آبجکت‌های اصلی
+# ══════════════════════════════════════════════════════════════════
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
 
-    gy2 = gy - 1600 if gy > 1600 else gy - 621
-    gm2 = gm - 1
-    gd2 = gd - 1
-
-    g_day_no = (
-        365 * gy2
-        + (gy2 + 3) // 4
-        - (gy2 + 99) // 100
-        + (gy2 + 399) // 400
-    )
-    for i in range(gm2):
-        g_day_no += g_days_in_month[i]
-    if gm2 > 1 and ((gy % 4 == 0 and gy % 100 != 0) or (gy % 400 == 0)):
-        g_day_no += 1
-    g_day_no += gd2
-
-    j_day_no = g_day_no - 79
-
-    j_np = j_day_no // 12053
-    j_day_no %= 12053
-
-    jy = 979 + 33 * j_np + 4 * (j_day_no // 1461)
-    j_day_no %= 1461
-
-    if j_day_no >= 366:
-        jy += (j_day_no - 1) // 365
-        j_day_no = (j_day_no - 1) % 365
-
-    for i in range(12):
-        if j_day_no < j_days_in_month[i]:
-            jm = i + 1
-            jd = j_day_no + 1
-            break
-        j_day_no -= j_days_in_month[i]
-
-    return jy, jm, jd
+background_tasks = set()   # نگه‌داری رفرنس تسک‌ها تا garbage collect نشوند
+sessions = {}              # chat_id -> {"ts", "items", "mode", "selected"}
+scrape_lock = asyncio.Lock()   # فقط یک صفحه‌ی NAATI در هر لحظه باز شود (کنترل RAM)
 
 
-PERSIAN_WEEKDAYS = [
-    "دوشنبه",
-    "سه‌شنبه",
-    "چهارشنبه",
-    "پنج‌شنبه",
-    "جمعه",
-    "شنبه",
-    "یکشنبه",
-]
-PERSIAN_MONTHS = [
-    "فروردین",
-    "اردیبهشت",
-    "خرداد",
-    "تیر",
-    "مرداد",
-    "شهریور",
-    "مهر",
-    "آبان",
-    "آذر",
-    "دی",
-    "بهمن",
-    "اسفند",
-]
+def esc(value):
+    return html.escape(str(value))
 
 
-def convert_sydney_str_to_tehran_info(sydney_date_str):
-    try:
-        clean_str = re.sub(r"\s+", " ", sydney_date_str.strip())
-        dt_sydney = datetime.strptime(clean_str, "%d-%m-%Y %I:%M %p")
-        dt_sydney = dt_sydney.replace(tzinfo=ZoneInfo("Australia/Sydney"))
-
-        dt_tehran = dt_sydney.astimezone(ZoneInfo("Asia/Tehran"))
-
-        jy, jm, jd = gregorian_to_jalali(
-            dt_tehran.year, dt_tehran.month, dt_tehran.day
-        )
-        weekday_name = PERSIAN_WEEKDAYS[dt_tehran.weekday()]
-        month_name = PERSIAN_MONTHS[jm - 1]
-
-        time_str = dt_tehran.strftime("%H:%M")
-        return f"{weekday_name} {jd} {month_name} {jy} - ساعت {time_str} (تهران)"
-    except Exception as e:
-        logging.error(f"Error converting date timezone: {e}")
-        return "ساعت تهران نامشخص"
+def btn(text, data):
+    return InlineKeyboardButton(text=text, callback_data=data)
 
 
-# ==================== نصب اتوماتیک مرورگر ====================
-def ensure_playwright_browsers():
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            check=True,
-        )
-    except Exception as e:
-        logging.warning(f"Playwright browser auto-install notice: {e}")
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-ensure_playwright_browsers()
-
-
-# ==================== مدیریت دیتابیس (Async & WAL) ====================
-def get_db_connection():
-    conn = sqlite3.connect(DB_PATH, timeout=30.0)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
-
-
-def _init_db_sync():
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS monitors (
-                chat_id INTEGER PRIMARY KEY,
-                username TEXT,
-                mode TEXT,
-                target_date TEXT,
-                selected_dates TEXT,
-                last_seats TEXT,
-                cached_snapshot TEXT,
-                error_notified INTEGER DEFAULT 0,
-                consecutive_errors INTEGER DEFAULT 0,
-                first_error_time REAL DEFAULT 0
-            )
-        """)
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS admin_attempts (
-                chat_id INTEGER PRIMARY KEY,
-                attempts INTEGER,
-                lockout_until REAL
-            )
-        """)
-        conn.commit()
-
-
-async def init_db():
-    await asyncio.to_thread(_init_db_sync)
-
-
-def _save_monitor_sync(
-    chat_id,
-    username,
-    mode,
-    target_date,
-    selected_dates,
-    last_seats,
-    cached_snapshot,
-    error_notified,
-):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT OR REPLACE INTO monitors (chat_id, username, mode, target_date, selected_dates, last_seats, cached_snapshot, error_notified, consecutive_errors, first_error_time)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
-        """,
-            (
-                chat_id,
-                username,
-                mode,
-                target_date,
-                selected_dates,
-                last_seats,
-                cached_snapshot,
-                error_notified,
-            ),
-        )
-        conn.commit()
-
-
-async def save_monitor(
-    chat_id,
-    username,
-    mode,
-    target_date="",
-    selected_dates="",
-    last_seats="",
-    cached_snapshot="",
-    error_notified=0,
-):
-    await asyncio.to_thread(
-        _save_monitor_sync,
-        chat_id,
-        username,
-        mode,
-        target_date,
-        selected_dates,
-        last_seats,
-        cached_snapshot,
-        error_notified,
-    )
-
-
-def _get_monitor_sync(chat_id):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT mode, target_date, selected_dates, last_seats, cached_snapshot, username, error_notified, consecutive_errors, first_error_time FROM monitors WHERE chat_id = ?",
-            (chat_id,),
-        )
-        row = cursor.fetchone()
-        if row:
-            return {
-                "mode": row[0],
-                "target_date": row[1],
-                "selected_dates": row[2].split(",") if row[2] else [],
-                "last_seats": row[3],
-                "cached_snapshot": row[4].split(",") if row[4] else [],
-                "username": row[5],
-                "error_notified": row[6],
-                "consecutive_errors": row[7] if len(row) > 7 and row[7] is not None else 0,
-                "first_error_time": row[8] if len(row) > 8 and row[8] is not None else 0,
-            }
-    return None
-
-
-async def get_monitor(chat_id):
-    return await asyncio.to_thread(_get_monitor_sync, chat_id)
-
-
-def _record_error_and_check_cancel_sync(chat_id):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT consecutive_errors, first_error_time FROM monitors WHERE chat_id = ?", (chat_id,))
-        row = cursor.fetchone()
-        if not row:
-            return False
-        
-        curr_errors = row[0] if row[0] else 0
-        first_time = row[1] if row[1] else 0
-        now = time.time()
-        
-        if first_time == 0 or (now - first_time > 3600):
-            new_errors = 1
-            new_first_time = now
-        else:
-            new_errors = curr_errors + 1
-            new_first_time = first_time
-            
-        if new_errors >= 7:
-            cursor.execute("DELETE FROM monitors WHERE chat_id = ?", (chat_id,))
-            conn.commit()
-            return True
-        else:
-            cursor.execute("UPDATE monitors SET consecutive_errors = ?, first_error_time = ? WHERE chat_id = ?", 
-                           (new_errors, new_first_time, chat_id))
-            conn.commit()
-            return False
-
-
-async def record_error_and_check_cancel(chat_id):
-    return await asyncio.to_thread(_record_error_and_check_cancel_sync, chat_id)
-
-
-def _reset_error_counter_sync(chat_id):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("UPDATE monitors SET consecutive_errors = 0, first_error_time = 0 WHERE chat_id = ?", (chat_id,))
-        conn.commit()
-
-
-async def reset_error_counter(chat_id):
-    await asyncio.to_thread(_reset_error_counter_sync, chat_id)
-
-
-def _update_error_status_sync(chat_id, status_value):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute(
-            "UPDATE monitors SET error_notified = ? WHERE chat_id = ?",
-            (status_value, chat_id),
-        )
-        conn.commit()
-
-
-async def update_error_status(chat_id, status_value):
-    await asyncio.to_thread(_update_error_status_sync, chat_id, status_value)
-
-
-def _remove_monitor_sync(chat_id):
-    with get_db_connection() as conn:
-        cursor = conn.cursor()
-        cursor.execute("DELETE FROM monitors WHERE chat_id = ?", (chat_id,))
-        conn.commit()
-
-
-async def remove_monitor(chat_id):
-    await asyncio.to_thread(_remove_monitor_sync, chat_id)
-
-
-# ==================== وب‌سرور زنده نگه داشتن RENDER ====================
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 4] وب‌سرور Flask (health check برای هاستینگ)
+# ══════════════════════════════════════════════════════════════════
 flask_app = Flask(__name__)
 
 
 @flask_app.route("/")
-def keep_alive():
-    return "NAATI Monitor Bot is Active and Running!", 200
+def health_check():
+    return "NAATI Monitor Bot is running", 200
 
 
-def run_flask_server():
-    port = int(os.environ.get("PORT", 10000))
-    flask_app.run(host="0.0.0.0", port=port, use_reloader=False)
+def run_flask():
+    flask_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
 
 
-threading.Thread(target=run_flask_server, daemon=True).start()
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 5] ابزار تاریخ: سیدنی ← تهران و تاریخ شمسی
+# ══════════════════════════════════════════════════════════════════
+PERSIAN_WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یکشنبه"]
+PERSIAN_MONTHS = [
+    "فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+    "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند",
+]
+SYDNEY_DATE_FORMATS = ("%d-%m-%Y %I:%M %p", "%d-%m-%Y %I:%M%p", "%d-%m-%Y %H:%M")
 
 
-# ==================== کیبوردهای ربات ====================
-async def get_main_inline_keyboard(chat_id=None):
-    keyboard = []
-    if chat_id and await get_monitor(chat_id):
-        keyboard.append([
-            InlineKeyboardButton(
-                "📊 مشاهده وضعیت پایش فعال", callback_data="btn_status"
-            )
-        ])
-        keyboard.append([
-            InlineKeyboardButton(
-                "⛔ لغو پایش فعلی", callback_data="btn_stop_monitor"
-            )
-        ])
-
-    keyboard.append([
-        InlineKeyboardButton(
-            "🔍 استخراج و انتخاب تاریخ از NAATI", callback_data="btn_list"
-        )
-    ])
-    return InlineKeyboardMarkup(keyboard)
-
-
-def get_single_main_menu_keyboard():
-    keyboard = [
-        [InlineKeyboardButton("📊 وضعیت پایش من", callback_data="btn_status")],
-        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
-
-
-def get_mode_selection_keyboard():
-    keyboard = [
-        [
-            InlineKeyboardButton("🎯 انتخاب تکی", callback_data="mode_single"),
-            InlineKeyboardButton(
-                "📌 انتخاب چندتایی (حداکثر ۴)", callback_data="mode_multi"
-            ),
-        ],
-        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
-
-
-def get_error_retry_keyboard():
-    keyboard = [
-        [
-            InlineKeyboardButton(
-                "🔄 تلاش مجدد بارگذاری درخواست",
-                callback_data="btn_retry_monitor",
-            )
-        ],
-        [InlineKeyboardButton("🔍 انتخاب تاریخ جدید", callback_data="btn_list")],
-        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
-
-
-async def safe_delete_message(
-    context: ContextTypes.DEFAULT_TYPE, chat_id: int, message_id: int
-):
-    try:
-        await context.bot.delete_message(
-            chat_id=chat_id, message_id=message_id
-        )
-    except Exception:
-        pass
-
-
-class StatusTracker:
-    def __init__(self, message):
-        self.message = message
-        self.steps = []
-
-    async def update(self, step_text, status="in_progress", error_msg=None):
-        if status == "in_progress":
-            self.steps.append(f"⏳ {step_text}")
-        elif status == "success":
-            if self.steps:
-                self.steps[-1] = f"✅ {step_text}"
-        elif status == "failed":
-            if self.steps:
-                self.steps[-1] = f"❌ {step_text}"
-            if error_msg:
-                safe_err = html.escape(str(error_msg)[:200])
-                self.steps.append(f"\n⚠️ علت خطا:\n{safe_err}")
-
-        full_text = (
-            "⚙️ <b>وضعیت پردازش:</b>\n"
-            "<i>(این عملیات ممکن است حدود ۱ دقیقه زمان ببرد، لطفاً منتظر بمانید...)</i>\n\n"
-            + "\n".join(self.steps)
-        )
+def parse_sydney(raw):
+    """رشته‌ی تاریخ سایت NAATI (به وقت سیدنی) را به datetime آگاه از منطقه‌ی زمانی تبدیل می‌کند."""
+    clean = re.sub(r"\s+", " ", raw.strip()).upper()
+    for fmt in SYDNEY_DATE_FORMATS:
         try:
-            await self.message.edit_text(full_text, parse_mode="HTML")
-        except Exception as e:
-            logging.error(f"Error updating tracker message: {e}")
-
-    async def delete_status_message(self):
-        try:
-            await self.message.delete()
-        except Exception:
-            pass
+            return datetime.strptime(clean, fmt).replace(tzinfo=ZoneInfo("Australia/Sydney"))
+        except ValueError:
+            continue
+    return None
 
 
-# ==================== دریافت داده‌ها از NAATI ====================
-async def fetch_filtered_naati_dates(tracker: StatusTracker = None):
-    async with async_playwright() as p:
-        if tracker:
-            await tracker.update("شروع فرآیند بررسی سایت ناتی", "in_progress")
-        browser = None
-        context = None
-        try:
-            browser = await p.chromium.launch(
-                headless=True,
-                args=[
-                    "--no-sandbox",
-                    "--disable-setuid-sandbox",
-                    "--disable-dev-shm-usage",
-                    "--disable-gpu",
-                ],
+def to_tehran_label(raw):
+    """مثلاً: «شنبه ۲۵ مرداد ۱۴۰۴ - ساعت ۱۴:۳۰ (تهران)»"""
+    dt = parse_sydney(raw)
+    if not dt:
+        return "ساعت تهران نامشخص"
+    local = dt.astimezone(ZoneInfo("Asia/Tehran"))
+    jd = jdatetime.date.fromgregorian(date=local.date())
+    weekday = PERSIAN_WEEKDAYS[local.weekday()]
+    return f"{weekday} {jd.day} {PERSIAN_MONTHS[jd.month - 1]} {jd.year} - ساعت {local:%H:%M} (تهران)"
+
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 6] دیتابیس (پایش‌ها و شمارش خطا)
+#   جدول monitors: هر کاربر حداکثر یک پایش فعال دارد (تکی یا چندتایی).
+# ══════════════════════════════════════════════════════════════════
+def db():
+    return closing(sqlite3.connect(DB_PATH, timeout=30))
+
+
+def init_db():
+    with db() as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS monitors (
+                chat_id         INTEGER PRIMARY KEY,
+                mode            TEXT NOT NULL,       -- 'single' | 'multi'
+                dates_json      TEXT NOT NULL,       -- {"تاریخ": "ظرفیت"}
+                known_json      TEXT NOT NULL,       -- همه‌ی تاریخ‌های دیده‌شده در سایت
+                error_count     INTEGER DEFAULT 0,
+                first_error_at  REAL DEFAULT 0
             )
-            context = await browser.new_context()
-            page = await context.new_page()
-            if tracker:
-                await tracker.update("شروع فرآیند بررسی سایت ناتی", "success")
-                await tracker.update("شروع پردازش", "in_progress")
-            await page.goto(
-                "https://www.naati.com.au/test-date/",
-                wait_until="networkidle",
-                timeout=45000,
-            )
-            if tracker:
-                await tracker.update("شروع پردازش", "success")
-                await tracker.update("پردازش ظرفیت‌ها", "in_progress")
-            selects = page.locator("select")
-            await selects.nth(0).wait_for(timeout=10000)
-            await selects.nth(0).select_option(
-                label="Credentialed Community Language Test"
-            )
-            await page.wait_for_timeout(1000)
-            if tracker:
-                await tracker.update("پردازش ظرفیت‌ها ", "success")
-                await tracker.update("تبدیل تاریخ  و فارسی سازی ظرفیت‌ها", "in_progress")
-            await selects.nth(1).select_option(label="Persian")
-            await page.wait_for_timeout(1500)
-            if tracker:
-                await tracker.update("تبدیل تاریخ  و فارسی سازی ظرفیت‌ها", "success")
-                await tracker.update("آماده سازی نتایج جهت نمایش", "in_progress")
-            await page.wait_for_selector("table tbody tr", timeout=10000)
-            rows = await page.query_selector_all("table tbody tr")
-            all_dates = []
-            for row in rows:
-                cells = await row.query_selector_all("td")
-                if len(cells) >= 5:
-                    test_type = (await cells[0].inner_text()).strip()
-                    lang = (await cells[1].inner_text()).strip()
-                    loc = (await cells[2].inner_text()).strip()
-                    raw_date = (
-                        (await cells[3].inner_text()).strip().replace("\n", " ")
-                    )
-                    seats = (await cells[4].inner_text()).strip()
-                    all_dates.append({
-                        "test_type": test_type,
-                        "language": lang,
-                        "location": loc,
-                        "date": raw_date,
-                        "seats": seats,
-                    })
-            if tracker:
-                await tracker.update("آماده سازی نتایج جهت نمایش", "success")
-            return all_dates, None
-        except Exception as e:
-            error_details = str(e)
-            logging.error(f"Error fetching data: {error_details}")
-            if tracker:
-                last_step_text = (
-                    tracker.steps[-1].replace("⏳ ", "").replace("...", "")
-                    if tracker.steps
-                    else "پردازش"
-                )
-                await tracker.update(last_step_text, "failed", error_details)
-            return None, error_details
-        finally:
-            if context:
-                await context.close()
-            if browser:
-                await browser.close()
+        """)
+        conn.commit()
 
 
-# ==================== هاندلرهای اصلی ====================
-async def send_main_menu(chat_id: int, context: ContextTypes.DEFAULT_TYPE, message_id: int = None):
-    """تابع مرکزی و هوشمند جهت ارسال یا ویرایش منوی اصلی"""
-    main_kb = await get_main_inline_keyboard(chat_id)
-    
-    if message_id:
-        try:
-            await context.bot.edit_message_text(
-                chat_id=chat_id,
-                message_id=message_id,
-                text=MAIN_MENU_TEXT,
-                parse_mode="HTML",
-                reply_markup=main_kb
-            )
-            return
-        except Exception:
-            pass
-
-    await context.bot.send_message(
-        chat_id=chat_id,
-        text=MAIN_MENU_TEXT,
-        parse_mode="HTML",
-        reply_markup=main_kb
-    )
+def _row_to_monitor(chat_id, row):
+    return {
+        "chat_id": chat_id,
+        "mode": row[0],
+        "dates": json.loads(row[1]),
+        "known": json.loads(row[2]),
+    }
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """هندلر دستور /start"""
-    chat_id = update.effective_chat.id
-    USER_TEMP_SELECTIONS.pop(chat_id, None)
-    await send_main_menu(chat_id, context)
+def get_monitor(chat_id):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT mode, dates_json, known_json FROM monitors WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+    return _row_to_monitor(chat_id, row) if row else None
 
 
-async def handle_text_buttons(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-):
-    text = update.message.text
-    chat_id = update.effective_chat.id
-    USER_TEMP_SELECTIONS.pop(chat_id, None)
-    if text in [
-        "🔙 برگشت به منوی اصلی",
-        "↩️ برگشت به صفحه قبل",
-        "برگشت به منوی اصلی",
-        "برگشت به صفحه قبل",
-    ]:
-        await send_main_menu(chat_id, context)
+def list_monitors():
+    with db() as conn:
+        rows = conn.execute("SELECT chat_id, mode, dates_json, known_json FROM monitors").fetchall()
+    return [_row_to_monitor(r[0], r[1:]) for r in rows]
 
 
-async def show_status(chat_id):
-    monitor_info = await get_monitor(chat_id)
-    if not monitor_info:
-        return "ℹ️ شما در حال حاضر هیچ پایش فعالی ندارید."
-    mode = monitor_info.get("mode")
-    if mode == "single":
-        d = html.escape(str(monitor_info["target_date"]))
-        tehran_str = convert_sydney_str_to_tehran_info(monitor_info["target_date"])
-        s = html.escape(str(monitor_info["last_seats"]))
-        return (
-            f"🎯 <b>پایش تکی فعال است:</b>\n\n"
-            f"📅 <b>تاریخ (سیدنی):</b> {d}\n"
-            f"⏰ <b>معادل تهران:</b> {html.escape(tehran_str)}\n"
-            f"💺 <b>آخرین ظرفیت ثبت‌شده:</b> {s}\n\n"
-            f"🔔 <b>شرط هشدار:</b> تغییر ظرفیت این تاریخ یا باز شدن تاریخ‌های جدید در سایت."
+def save_monitor(chat_id, mode, dates, known):
+    """پایش قبلی (اگر بود) جایگزین می‌شود و شمارنده‌ی خطا صفر می‌شود."""
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO monitors (chat_id, mode, dates_json, known_json, error_count, first_error_at) "
+            "VALUES (?, ?, ?, ?, 0, 0)",
+            (chat_id, mode, json.dumps(dates, ensure_ascii=False), json.dumps(known, ensure_ascii=False)),
         )
-    elif mode == "multi":
-        dates_list = []
-        for d in monitor_info.get("selected_dates", []):
-            t_str = convert_sydney_str_to_tehran_info(d)
-            dates_list.append(
-                f"• {html.escape(d)}\n  ⏰ <i>{html.escape(t_str)}</i>"
-            )
+        conn.commit()
 
-        seats_info = html.escape(str(monitor_info["last_seats"]))
-        return (
-            f"📌 <b>پایش چندتایی فعال است:</b>\n\n"
-            f"📅 <b>تاریخ‌های تحت پایش:</b>\n" + "\n".join(dates_list) + "\n\n"
-            f"💺 <b>آخرین وضعیت ظرفیت‌ها:</b>\n{seats_info}"
+
+def update_monitor(chat_id, dates, known):
+    with db() as conn:
+        conn.execute(
+            "UPDATE monitors SET dates_json = ?, known_json = ? WHERE chat_id = ?",
+            (json.dumps(dates, ensure_ascii=False), json.dumps(known, ensure_ascii=False), chat_id),
         )
+        conn.commit()
 
 
-async def button_click(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    chat_id = update.effective_chat.id
-    username = (
-        update.effective_user.username
-        or update.effective_user.first_name
-        or "Unknown"
-    )
+def delete_monitor(chat_id):
+    with db() as conn:
+        conn.execute("DELETE FROM monitors WHERE chat_id = ?", (chat_id,))
+        conn.commit()
 
-    if query.data == "btn_main":
-        USER_TEMP_SELECTIONS.pop(chat_id, None)
-        await send_main_menu(chat_id, context, query.message.message_id)
-        return
 
-    if query.data == "btn_status":
-        await safe_delete_message(context, chat_id, query.message.message_id)
-        status_text = await show_status(chat_id)
-        await context.bot.send_message(
-            chat_id,
-            status_text,
-            parse_mode="HTML",
-            reply_markup=get_single_main_menu_keyboard(),
-        )
-        return
+def reset_errors(chat_id):
+    with db() as conn:
+        conn.execute("UPDATE monitors SET error_count = 0, first_error_at = 0 WHERE chat_id = ?", (chat_id,))
+        conn.commit()
 
-    if query.data == "btn_stop_monitor":
-        USER_TEMP_SELECTIONS.pop(chat_id, None)
-        await remove_monitor(chat_id)
-        await safe_delete_message(context, chat_id, query.message.message_id)
-        main_kb = await get_main_inline_keyboard(chat_id)
-        await context.bot.send_message(
-            chat_id,
-            "✅ <b>پایش شما با موفقیت متوقف شد.</b>\n\n" + MAIN_MENU_TEXT,
-            parse_mode="HTML",
-            reply_markup=main_kb,
-        )
-        return
 
-    if query.data == "btn_retry_monitor":
-        await safe_delete_message(context, chat_id, query.message.message_id)
-        monitor_info = await get_monitor(chat_id)
-        if not monitor_info:
-            await send_main_menu(chat_id, context)
-            return
-        status_msg = await context.bot.send_message(
-            chat_id,
-            "⚙️ <b>وضعیت پردازش:</b>\n<i>(این عملیات ممکن است حدود ۱ دقیقه زمان ببرد، لطفاً منتظر بمانید...)</i>\n\n⏳ شروع فرآیند بررسی",
-            parse_mode="HTML",
-        )
-        tracker = StatusTracker(status_msg)
-        data, error_err = await fetch_filtered_naati_dates(tracker)
-        await tracker.delete_status_message()
-
-        if not data:
-            if error_err and ("select option action" in error_err or "Timeout" in error_err):
-                is_cancelled = await record_error_and_check_cancel(chat_id)
-                if is_cancelled:
-                    cancel_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔄 فعال‌سازی مجدد پایش", callback_data="btn_list")],
-                        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")]
-                    ])
-                    await context.bot.send_message(
-                        chat_id,
-                        "⚠️ <b>پایش شما کنسل شد!</b>\n\nبه علت بروز ۷ بار خطای متوالی در ارتباط با سایت NAATI در یک ساعت گذشته، پایش شما متوقف گردید.\nبا استفاده از دکمه زیر می‌توانید مجدداً فرآیند را اجرا و پایش را فعال کنید.",
-                        parse_mode="HTML",
-                        reply_markup=cancel_keyboard,
-                    )
-                    return
-
-            safe_err = (
-                html.escape(str(error_err)[:250])
-                if error_err
-                else "عدم پاسخگویی سرور NAATI"
-            )
-            await context.bot.send_message(
-                chat_id,
-                f"❌ <b>تلاش مجدد ناموفق بود!</b>\n\n⚠️ علت خطا:\n{safe_err}",
-                parse_mode="HTML",
-                reply_markup=get_error_retry_keyboard(),
-            )
+def register_error(chat_id):
+    """
+    یک خطای پایش را ثبت می‌کند. اگر ERROR_LIMIT خطا در ERROR_WINDOW ثانیه رخ داده باشد،
+    پایش حذف می‌شود و True برمی‌گرداند.
+    """
+    now = time.time()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT error_count, first_error_at FROM monitors WHERE chat_id = ?", (chat_id,)
+        ).fetchone()
+        if not row:
+            return False
+        count, first = row
+        if not first or now - first > ERROR_WINDOW:
+            count, first = 0, now
+        count += 1
+        if count >= ERROR_LIMIT:
+            conn.execute("DELETE FROM monitors WHERE chat_id = ?", (chat_id,))
+            cancelled = True
         else:
-            await reset_error_counter(chat_id)
-            await update_error_status(chat_id, 0)
-            await context.bot.send_message(
-                chat_id,
-                "✅ <b>اتصال برقرار شد! پایش شما مجدداً بدون مشکل فعال گردید.</b>",
-                parse_mode="HTML",
-                reply_markup=get_single_main_menu_keyboard(),
+            conn.execute(
+                "UPDATE monitors SET error_count = ?, first_error_at = ? WHERE chat_id = ?",
+                (count, first, chat_id),
             )
-        return
+            cancelled = False
+        conn.commit()
+    return cancelled
 
-    if query.data == "btn_list":
-        current_msg_id = query.message.message_id
-        status_msg = await context.bot.send_message(
-            chat_id,
-            "⚙️ <b>وضعیت پردازش:</b>\n<i>(این عملیات ممکن است حدود ۱ دقیقه زمان ببرد، لطفاً منتظر بمانید...)</i>\n\n⏳ شروع فرآیند بررسی",
-            parse_mode="HTML",
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 7] اسکرپر NAATI (Playwright)
+#   یک مرورگر مشترک نگه داشته می‌شود؛ هر درخواست فقط یک context موقت می‌سازد.
+# ══════════════════════════════════════════════════════════════════
+class ScrapeError(Exception):
+    """خطای مشخص‌شده‌ی اسکرپر. kind: timeout | network | structure | unknown"""
+
+    def __init__(self, kind, detail):
+        super().__init__(detail)
+        self.kind = kind
+        self.detail = str(detail)[:200]
+
+
+SCRAPE_ERROR_HINTS = {
+    "timeout": "سایت NAATI در زمان مقرر پاسخ نداد.",
+    "network": "ارتباط با مرورگر یا سایت NAATI برقرار نشد.",
+    "structure": "ساختار صفحه‌ی NAATI تغییر کرده یا جدول تاریخ‌ها خالی است.",
+    "unknown": "خطای نامشخص در دریافت اطلاعات.",
+}
+
+
+class BrowserManager:
+    def __init__(self):
+        self._pw = None
+        self._browser = None
+
+    async def get(self):
+        if self._browser and self._browser.is_connected():
+            return self._browser
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+        self._browser = await self._pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
         )
-        tracker = StatusTracker(status_msg)
-        data, error_err = await fetch_filtered_naati_dates(tracker)
-        await tracker.delete_status_message()
-        await safe_delete_message(context, chat_id, current_msg_id)
+        return self._browser
 
-        if not data:
-            if error_err and ("select option action" in error_err or "Timeout" in error_err):
-                is_cancelled = await record_error_and_check_cancel(chat_id)
-                if is_cancelled:
-                    cancel_keyboard = InlineKeyboardMarkup([
-                        [InlineKeyboardButton("🔄 فعال‌سازی مجدد پایش", callback_data="btn_list")],
-                        [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")]
-                    ])
-                    await context.bot.send_message(
-                        chat_id,
-                        "⚠️ <b>پایش شما کنسل شد!</b>\n\nبه علت بروز ۷ بار خطای متوالی در ارتباط با سایت NAATI در یک ساعت گذشته، پایش شما متوقف گردید.\nبا استفاده از دکمه زیر می‌توانید مجدداً فرآیند را اجرا و پایش را فعال کنید.",
-                        parse_mode="HTML",
-                        reply_markup=cancel_keyboard,
-                    )
-                    return
-
-            safe_err = (
-                html.escape(str(error_err)[:250])
-                if error_err
-                else "عدم پاسخگویی سرور NAATI"
-            )
-            await context.bot.send_message(
-                chat_id,
-                f"❌ <b>خطا در برقرار ارتباط با سایت NAATI!</b>\n\n⚠️ علت خطا:\n{safe_err}",
-                parse_mode="HTML",
-                reply_markup=get_error_retry_keyboard(),
-            )
-            return
-
-        context.user_data["cached_dates"] = data
-        msg = "🗓️ <b>تاریخ‌های فعال آزمون CCL فارسی در سایت:</b>\n\n"
-        for idx, item in enumerate(data, 1):
-            tehran_time_info = convert_sydney_str_to_tehran_info(item["date"])
-            msg += (
-                f"{idx}. 📍 {html.escape(item['location'])} | "
-                f"📅 {html.escape(item['date'])} | "
-                f"💺 {html.escape(item['seats'])}\n"
-                f"    ⏰ <i>{html.escape(tehran_time_info)}</i>\n\n"
-            )
-        msg += "👇 <b>لطفاً نحوه پایش را مشخص کنید:</b>"
-        await context.bot.send_message(
-            chat_id,
-            msg,
-            parse_mode="HTML",
-            reply_markup=get_mode_selection_keyboard(),
-        )
-        return
-
-    elif query.data == "mode_single":
-        await safe_delete_message(context, chat_id, query.message.message_id)
-        data = context.user_data.get("cached_dates", [])
-        if not data:
-            await context.bot.send_message(
-                chat_id,
-                "⚠️ اطلاعات منقضی شده، لطفاً دوباره دریافت لیست را بزنید.",
-                reply_markup=get_single_main_menu_keyboard(),
-            )
-            return
-        keyboard = []
-        for idx, item in enumerate(data[:10]):
-            keyboard.append([
-                InlineKeyboardButton(
-                    f"📅 {item['date']} (💺 {item['seats']})",
-                    callback_data=f"select_single_{idx}",
-                )
-            ])
-        keyboard.append(
-            [InlineKeyboardButton("🏠 منوی اصلی", callback_data="btn_main")]
-        )
-        await context.bot.send_message(
-            chat_id,
-            "🎯 <b>یک تاریخ را جهت پایش تکی انتخاب کنید:</b>",
-            parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-        )
-        return
-
-    elif query.data.startswith("select_single_"):
-        await safe_delete_message(context, chat_id, query.message.message_id)
-        idx = int(query.data.split("_")[-1])
-        data = context.user_data.get("cached_dates", [])
-        if idx >= len(data):
-            return
-        selected_item = data[idx]
-        cached_snapshot = ",".join([d["date"] for d in data])
-        await save_monitor(
-            chat_id=chat_id,
-            username=username,
-            mode="single",
-            target_date=selected_item["date"],
-            last_seats=selected_item["seats"],
-            cached_snapshot=cached_snapshot,
-            error_notified=0,
-        )
-        d_safe = html.escape(selected_item["date"])
-        t_tehran_safe = html.escape(
-            convert_sydney_str_to_tehran_info(selected_item["date"])
-        )
-        await context.bot.send_message(
-            chat_id,
-            f"✅ <b>پایش تکی با موفقیت فعال شد!</b>\n\n📅 <b>تاریخ:</b> {d_safe}\n⏰ <b>ساعت تهران:</b> {t_tehran_safe}",
-            parse_mode="HTML",
-            reply_markup=get_single_main_menu_keyboard(),
-        )
-        return
+    async def close(self):
+        if self._browser:
+            await self._browser.close()
+        if self._pw:
+            await self._pw.stop()
 
 
-# ==================== هاندر خطای عمومی ====================
-async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logging.error(f"Global Error Catch: {context.error}", exc_info=context.error)
+browser_mgr = BrowserManager()
 
 
-# ==================== راه اندازی اصلی ====================
-async def post_init(application):
-    await init_db()
+async def fetch_naati_dates():
+    """
+    سایت را می‌خواند و لیست تاریخ‌های فعال آزمون فارسی را برمی‌گرداند:
+    [{"location", "date", "seats"}, ...]
+    """
+    async with scrape_lock:
+        browser = await browser_mgr.get()
+        context = await browser.new_context()
+        try:
+            page = await context.new_page()
+            await page.goto(NAATI_URL, wait_until="networkidle", timeout=SCRAPE_TIMEOUT_MS)
+
+            selects = page.locator("select")
+            await selects.nth(0).wait_for(timeout=15_000)
+            await selects.nth(0).select_option(label=TEST_LABEL)
+            await page.wait_for_timeout(1000)
+            await selects.nth(1).select_option(label=LANGUAGE_LABEL)
+            await page.wait_for_timeout(1500)
+            await page.wait_for_selector("table tbody tr", timeout=15_000)
+
+            items = []
+            for row in await page.query_selector_all("table tbody tr"):
+                cells = await row.query_selector_all("td")
+                if len(cells) < 5:
+                    continue
+                texts = [(await cell.inner_text()).strip() for cell in cells[:5]]
+                items.append({
+                    "location": texts[2],
+                    "date": re.sub(r"\s+", " ", texts[3]),
+                    "seats": texts[4],
+                })
+
+            if not items:
+                raise ScrapeError("structure", "جدول تاریخ‌ها خالی بود")
+            return items
+        except ScrapeError:
+            raise
+        except PlaywrightTimeout as err:
+            raise ScrapeError("timeout", err) from err
+        except PlaywrightError as err:
+            raise ScrapeError("network", err) from err
+        except Exception as err:
+            raise ScrapeError("unknown", err) from err
+        finally:
+            await context.close()
 
 
-def main():
-    app = ApplicationBuilder().token(TELEGRAM_TOKEN).post_init(post_init).build()
-
-    # ۱. ثبت CommandHandler دستور start
-    app.add_handler(CommandHandler("start", start))
-
-    # ۲. ثبت CallbackQueryHandler کلیک روی دکمه‌ها
-    app.add_handler(CallbackQueryHandler(button_click))
-
-    # ۳. ثبت MessageHandler پیام‌های متنی
-    app.add_handler(
-        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_buttons)
+def scrape_error_text(err):
+    return (
+        "❌ <b>خطا در دریافت اطلاعات از NAATI</b>\n\n"
+        f"{SCRAPE_ERROR_HINTS.get(err.kind, SCRAPE_ERROR_HINTS['unknown'])}\n"
+        f"<i>جزئیات: {esc(err.detail)}</i>"
     )
 
-    # ۴. ثبت سیستم ثبت خطا
-    app.add_error_handler(global_error_handler)
 
-    print("Bot starting polling...")
-    app.run_polling()
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 8] متن‌ها و کیبوردها
+# ══════════════════════════════════════════════════════════════════
+MAIN_TEXT = (
+    "🤖 <b>دستیار هوشمند پایش آزمون NAATI CCL</b>\n\n"
+    "<b>امکانات ربات:</b>\n"
+    "• دریافت زنده‌ی تاریخ‌های فعال آزمون فارسی\n"
+    "• پایش یک تاریخ خاص (حالت تکی)\n"
+    "• پایش همزمان تا ۴ تاریخ (حالت چندتایی)\n"
+    "• اعلام فوری تغییر ظرفیت و باز شدن تاریخ‌های جدید\n\n"
+    "برای شروع، روی دکمه‌ی زیر بزنید:"
+)
+
+
+async def build_main_menu(chat_id):
+    has_monitor = (await asyncio.to_thread(get_monitor, chat_id)) is not None
+    rows = []
+    if has_monitor:
+        rows.append([btn("📊 وضعیت پایش فعال", "status")])
+        rows.append([btn("⛔ لغو پایش", "stop")])
+    rows.append([btn("🔍 دریافت تاریخ‌ها از NAATI", "list")])
+    return kb(rows)
+
+
+def back_kb():
+    return kb([[btn("🏠 منوی اصلی", "home")]])
+
+
+def retry_kb():
+    return kb([
+        [btn("🔄 تلاش مجدد", "list")],
+        [btn("🏠 منوی اصلی", "home")],
+    ])
+
+
+def list_kb():
+    return kb([
+        [btn("🎯 انتخاب تکی", "mode:single")],
+        [btn(f"📌 انتخاب چندتایی (حداکثر {MAX_WATCHED_DATES})", "mode:multi")],
+        [btn("🏠 منوی اصلی", "home")],
+    ])
+
+
+def list_text(items):
+    lines = ["🗓️ <b>تاریخ‌های فعال آزمون CCL فارسی:</b>\n"]
+    for i, it in enumerate(items[:MAX_LIST_ITEMS], 1):
+        lines.append(f"{i}. 📍 {esc(it['location'])} | 📅 {esc(it['date'])} | 💺 {esc(it['seats'])}")
+    if len(items) > MAX_LIST_ITEMS:
+        lines.append(f"\n… و {len(items) - MAX_LIST_ITEMS} تاریخ دیگر")
+    lines.append("\n👇 <b>نحوه‌ی پایش را انتخاب کنید:</b>")
+    return "\n".join(lines)
+
+
+def picker_text(mode):
+    if mode == "single":
+        return "🎯 <b>یک تاریخ را برای پایش انتخاب کنید:</b>"
+    return (
+        f"📌 <b>حداکثر {MAX_WATCHED_DATES} تاریخ را انتخاب کنید</b>\n"
+        "با هر بار زدن، تاریخ تیک می‌خورد یا برداشته می‌شود. در آخر دکمه‌ی «ثبت پایش» را بزنید."
+    )
+
+
+def picker_kb(session):
+    rows = []
+    selected = session["selected"]
+    for i, it in enumerate(session["items"][:MAX_LIST_ITEMS]):
+        label = f"{i + 1}. {it['date']} | 💺 {it['seats']}"
+        if session["mode"] == "single":
+            rows.append([btn(label, f"pick:{i}")])
+        else:
+            mark = "✅ " if i in selected else "▫️ "
+            rows.append([btn(mark + label, f"tog:{i}")])
+    if session["mode"] == "multi":
+        n = len(selected)
+        if n:
+            rows.append([btn(f"💾 ثبت پایش ({n} تاریخ)", "save")])
+        else:
+            rows.append([btn("💾 ابتدا حداقل یک تاریخ انتخاب کنید", "noop")])
+    rows.append([btn("🏠 منوی اصلی", "home")])
+    return kb(rows)
+
+
+def format_status(monitor):
+    if not monitor:
+        return "ℹ️ شما در حال حاضر هیچ پایش فعالی ندارید."
+    title = "🎯 <b>پایش تکی فعال است</b>" if monitor["mode"] == "single" else "📌 <b>پایش چندتایی فعال است</b>"
+    blocks = [
+        f"📅 <b>{esc(d)}</b>\n⏰ {esc(to_tehran_label(d))}\n💺 آخرین ظرفیت: {esc(seats)}"
+        for d, seats in monitor["dates"].items()
+    ]
+    return f"{title}\n\n" + "\n\n".join(blocks) + "\n\n🔔 هشدار در صورت تغییر ظرفیت یا باز شدن تاریخ جدید."
+
+
+def get_session(chat_id):
+    session = sessions.get(chat_id)
+    if not session or time.time() - session["ts"] > SESSION_TTL:
+        sessions.pop(chat_id, None)
+        return None
+    return session
+
+
+async def show(message: Message, text, markup=None):
+    """ویرایش پیام فعلی؛ اگر نشد (مثلاً پیام عکس است)، پیام جدید ارسال می‌شود."""
+    try:
+        await message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as err:
+        if "not modified" not in str(err).lower():
+            await message.answer(text, reply_markup=markup)
+
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 9] هندلرهای کاربر
+# ══════════════════════════════════════════════════════════════════
+@dp.message(CommandStart())
+async def cmd_start(message: Message):
+    sessions.pop(message.chat.id, None)
+    await message.answer(MAIN_TEXT, reply_markup=await build_main_menu(message.chat.id))
+
+
+@dp.callback_query(F.data == "home")
+async def cb_home(cq: CallbackQuery):
+    await cq.answer()
+    sessions.pop(cq.message.chat.id, None)
+    await show(cq.message, MAIN_TEXT, await build_main_menu(cq.message.chat.id))
+
+
+@dp.callback_query(F.data == "noop")
+async def cb_noop(cq: CallbackQuery):
+    await cq.answer("ابتدا حداقل یک تاریخ انتخاب کنید.", show_alert=True)
+
+
+@dp.callback_query(F.data == "status")
+async def cb_status(cq: CallbackQuery):
+    await cq.answer()
+    monitor = await asyncio.to_thread(get_monitor, cq.message.chat.id)
+    await show(cq.message, format_status(monitor), back_kb())
+
+
+@dp.callback_query(F.data == "stop")
+async def cb_stop(cq: CallbackQuery):
+    await cq.answer()
+    chat_id = cq.message.chat.id
+    await asyncio.to_thread(delete_monitor, chat_id)
+    sessions.pop(chat_id, None)
+    await show(
+        cq.message,
+        "✅ <b>پایش شما با موفقیت متوقف شد.</b>\n\n" + MAIN_TEXT,
+        await build_main_menu(chat_id),
+    )
+
+
+@dp.callback_query(F.data == "list")
+async def cb_list(cq: CallbackQuery):
+    await cq.answer()
+    chat_id = cq.message.chat.id
+    wait_msg = await cq.message.answer(
+        "⏳ در حال دریافت تاریخ‌ها از سایت NAATI...\n<i>ممکن است تا یک دقیقه طول بکشد.</i>"
+    )
+    try:
+        items = await fetch_naati_dates()
+    except ScrapeError as err:
+        logging.warning(f"manual fetch failed: {err.kind} - {err.detail}")
+        await show(wait_msg, scrape_error_text(err), retry_kb())
+        return
+
+    sessions[chat_id] = {"ts": time.time(), "items": items, "mode": None, "selected": []}
+    await show(wait_msg, list_text(items), list_kb())
+
+
+@dp.callback_query(F.data.startswith("mode:"))
+async def cb_mode(cq: CallbackQuery):
+    chat_id = cq.message.chat.id
+    session = get_session(chat_id)
+    if not session:
+        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        await show(cq.message, "⚠️ اطلاعات این لیست منقضی شده است.", retry_kb())
+        return
+    session["mode"] = cq.data.split(":", 1)[1]
+    session["selected"] = []
+    await cq.answer()
+    await show(cq.message, picker_text(session["mode"]), picker_kb(session))
+
+
+@dp.callback_query(F.data.startswith("pick:"))
+async def cb_pick_single(cq: CallbackQuery):
+    chat_id = cq.message.chat.id
+    session = get_session(chat_id)
+    if not session:
+        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        return
+    try:
+        idx = int(cq.data.split(":", 1)[1])
+        chosen = session["items"][idx]
+    except (ValueError, IndexError):
+        await cq.answer("انتخاب نامعتبر است.", show_alert=True)
+        return
+    await cq.answer()
+    await activate_monitor(cq, session, "single", [chosen])
+
+
+@dp.callback_query(F.data.startswith("tog:"))
+async def cb_toggle_multi(cq: CallbackQuery):
+    chat_id = cq.message.chat.id
+    session = get_session(chat_id)
+    if not session:
+        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        return
+    try:
+        idx = int(cq.data.split(":", 1)[1])
+    except ValueError:
+        await cq.answer()
+        return
+
+    selected = session["selected"]
+    if idx in selected:
+        selected.remove(idx)
+        await cq.answer("حذف شد")
+    elif len(selected) >= MAX_WATCHED_DATES:
+        await cq.answer(f"حداکثر {MAX_WATCHED_DATES} تاریخ می‌توانید انتخاب کنید.", show_alert=True)
+        return
+    else:
+        selected.append(idx)
+        await cq.answer("اضافه شد")
+    await show(cq.message, picker_text("multi"), picker_kb(session))
+
+
+@dp.callback_query(F.data == "save")
+async def cb_save_multi(cq: CallbackQuery):
+    chat_id = cq.message.chat.id
+    session = get_session(chat_id)
+    if not session or not session["selected"]:
+        await cq.answer("لیست منقضی شده یا تاریخی انتخاب نشده.", show_alert=True)
+        return
+    chosen = [session["items"][i] for i in session["selected"]]
+    await cq.answer()
+    await activate_monitor(cq, session, "multi", chosen)
+
+
+async def activate_monitor(cq: CallbackQuery, session, mode, chosen):
+    chat_id = cq.message.chat.id
+    dates = {it["date"]: it["seats"] for it in chosen}
+    known = [it["date"] for it in session["items"]]
+    await asyncio.to_thread(save_monitor, chat_id, mode, dates, known)
+    sessions.pop(chat_id, None)
+
+    blocks = [
+        f"📅 <b>{esc(d)}</b>\n⏰ {esc(to_tehran_label(d))}\n💺 ظرفیت فعلی: {esc(seats)}"
+        for d, seats in dates.items()
+    ]
+    text = (
+        "✅ <b>پایش با موفقیت فعال شد!</b>\n\n"
+        + "\n\n".join(blocks)
+        + "\n\n🔔 هر تغییر ظرفیت یا باز شدن تاریخ جدید، بلافاصله برایتان ارسال می‌شود."
+    )
+    await show(cq.message, text, back_kb())
+
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 10] موتور پایش دوره‌ای
+#   هر CHECK_INTERVAL ثانیه: سایت یک‌بار خوانده می‌شود، و برای همه‌ی پایش‌ها مقایسه و هشدار ارسال می‌شود.
+# ══════════════════════════════════════════════════════════════════
+def build_alert_text(changes, new_items):
+    parts = ["🔔 <b>تغییر در پایش شما</b>"]
+    for d, old, new in changes:
+        parts.append(
+            f"📅 <b>{esc(d)}</b>\n⏰ {esc(to_tehran_label(d))}\n"
+            f"💺 {esc(old)} ⬅️ <b>{esc(new)}</b>"
+        )
+    if new_items:
+        parts.append("🆕 <b>تاریخ‌های جدید در سایت:</b>")
+        for it in new_items[:10]:
+            parts.append(f"• {esc(it['date'])} | 💺 {esc(it['seats'])}\n  ⏰ {esc(to_tehran_label(it['date']))}")
+    return "\n\n".join(parts)
+
+
+async def process_monitor(monitor, current):
+    """ظرفیت‌ها و تاریخ‌های جدید را با وضعیت قبلی مقایسه و در صورت تغییر، پیام می‌فرستد."""
+    chat_id = monitor["chat_id"]
+    dates = dict(monitor["dates"])
+    changes = []
+    for d, old_seats in dates.items():
+        if d in current and current[d]["seats"] != old_seats:
+            changes.append((d, old_seats, current[d]["seats"]))
+            dates[d] = current[d]["seats"]
+
+    known = set(monitor["known"])
+    new_items = [it for d, it in current.items() if d not in known]
+
+    if not changes and not new_items:
+        return
+
+    try:
+        await bot.send_message(chat_id, build_alert_text(changes, new_items))
+    except TelegramForbiddenError:
+        logging.info(f"user {chat_id} blocked the bot; monitor removed")
+        await asyncio.to_thread(delete_monitor, chat_id)
+        return
+    except Exception as err:
+        logging.error(f"send alert to {chat_id} failed: {err}")
+        return
+
+    await asyncio.to_thread(update_monitor, chat_id, dates, list(current.keys()))
+
+
+async def run_monitor_cycle():
+    monitors = await asyncio.to_thread(list_monitors)
+    if not monitors:
+        return
+
+    try:
+        items = await fetch_naati_dates()
+    except ScrapeError as err:
+        logging.warning(f"monitor cycle failed: {err.kind} - {err.detail}")
+        for m in monitors:
+            cancelled = await asyncio.to_thread(register_error, m["chat_id"])
+            if cancelled:
+                try:
+                    await bot.send_message(
+                        m["chat_id"],
+                        f"⚠️ <b>پایش شما لغو شد.</b>\n\nبه دلیل {ERROR_LIMIT} خطای متوالی در ارتباط با سایت NAATI "
+                        f"در یک ساعت گذشته، پایش متوقف شد.\nبرای فعال‌سازی دوباره از منوی اصلی اقدام کنید.",
+                        reply_markup=back_kb(),
+                    )
+                except Exception:
+                    pass
+        return
+
+    current = {it["date"]: it for it in items}
+    for m in monitors:
+        await asyncio.to_thread(reset_errors, m["chat_id"])
+        await process_monitor(m, current)
+
+
+async def monitor_loop():
+    await asyncio.sleep(20)   # کمی صبر تا ربات کاملاً بالا بیاید
+    while True:
+        try:
+            await run_monitor_cycle()
+        except Exception:
+            logging.exception("monitor cycle crashed")
+        await asyncio.sleep(CHECK_INTERVAL)
+
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 11] هندلر خطای عمومی
+# ══════════════════════════════════════════════════════════════════
+@dp.error()
+async def on_error(event: ErrorEvent):
+    logging.exception(f"Unhandled error: {event.exception}")
+    return True
+
+
+# ══════════════════════════════════════════════════════════════════
+# [SECTION 12] نقطه شروع برنامه
+# ══════════════════════════════════════════════════════════════════
+async def main():
+    init_db()
+    threading.Thread(target=run_flask, daemon=True).start()
+    logging.info("Flask health server started.")
+
+    await bot.delete_webhook(drop_pending_updates=True)
+
+    task = asyncio.create_task(monitor_loop())
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await browser_mgr.close()
+        await bot.session.close()
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())
