@@ -26,7 +26,6 @@
 # ══════════════════════════════════════════════════════════════════
 import asyncio
 import html
-import io
 import json
 import logging
 import os
@@ -69,6 +68,8 @@ logging.getLogger("werkzeug").setLevel(logging.ERROR)
 # ══════════════════════════════════════════════════════════════════
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
+# آیدی عددی ادمین‌ها (با ویرگول جدا شود). مثال: 123456789,987654321
+ADMIN_IDS = {int(x) for x in re.split(r"[,\s]+", os.environ.get("ADMIN_IDS", "")) if x.isdigit()}
 DB_PATH = os.environ.get("DB_PATH", "monitors.db")
 PORT = int(os.environ.get("PORT", "10000"))
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "300"))
@@ -101,6 +102,7 @@ dp = Dispatcher(storage=MemoryStorage())
 background_tasks = set()
 sessions = {}                    # chat_id -> {"ts", "items", "mode", "selected"}
 scrape_lock = asyncio.Lock()     # فقط یک صفحه‌ی NAATI در هر لحظه
+ADMIN_SESSIONS = set()           # ادمین‌هایی که در همین اجرا با رمز وارد شده‌اند
 
 
 def esc(value):
@@ -236,6 +238,12 @@ def all_user_ids():
 
 # ---------- ادمین ----------
 def is_admin(user_id):
+    """
+    ادمین بودن: اول آیدی‌های ثابت ADMIN_IDS، بعد ادمین‌های واردشده در همین اجرا،
+    و در آخر دیتابیس. این‌طوری با ری‌استارت یا پاک شدن دیتابیس هم دسترسی قطع نمی‌شود.
+    """
+    if user_id in ADMIN_IDS or user_id in ADMIN_SESSIONS:
+        return True
     with db() as conn:
         row = conn.execute(
             "SELECT 1 FROM admins WHERE user_id = ? AND is_admin = 1 AND is_blocked = 0", (user_id,)
@@ -244,6 +252,8 @@ def is_admin(user_id):
 
 
 def is_blocked_admin(user_id):
+    if user_id in ADMIN_IDS:
+        return False
     with db() as conn:
         row = conn.execute("SELECT is_blocked FROM admins WHERE user_id = ?", (user_id,)).fetchone()
     return bool(row and row[0])
@@ -260,6 +270,7 @@ def check_admin_password(user_id, password):
                 (user_id,),
             )
             conn.commit()
+            ADMIN_SESSIONS.add(user_id)
             return True
         failed += 1
         blocked = 1 if failed >= MAX_ADMIN_ATTEMPTS else 0
@@ -780,7 +791,7 @@ async def admin_password_input(message: Message, state: FSMContext):
 
 async def _admin_guard(cq: CallbackQuery):
     if not await asyncio.to_thread(is_admin, cq.from_user.id):
-        await cq.answer("دسترسی ندارید.", show_alert=True)
+        await cq.answer("دسترسی ندارید. دوباره /admin بزنید.", show_alert=True)
         return False
     return True
 
@@ -820,7 +831,7 @@ async def adm_stats(cq: CallbackQuery):
         name = f"@{username}" if username else (full_name or "بدون نام")
         lines.append(f"• {esc(name)} | <code>{uid}</code> | {esc(str(joined)[:16])}")
     if users_total > len(recent):
-        lines.append(f"\n<i>برای لیست کامل روی «لیست کاربران (فایل)» بزنید.</i>")
+        lines.append("\n<i>برای لیست کامل روی «لیست کاربران (فایل)» بزنید.</i>")
     await show(cq.message, "\n".join(lines), admin_back_kb())
 
 
@@ -881,6 +892,7 @@ async def adm_broadcast_ask(cq: CallbackQuery, state: FSMContext):
 async def adm_broadcast_send(message: Message, state: FSMContext):
     if not await asyncio.to_thread(is_admin, message.from_user.id):
         await state.clear()
+        await message.answer("❌ دسترسی ندارید. دوباره /admin بزنید.")
         return
     text = message.text
     await state.clear()
