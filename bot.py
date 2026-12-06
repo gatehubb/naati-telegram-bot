@@ -70,16 +70,16 @@ DB_PATH        = os.environ.get("DB_PATH", "monitors.db")
 PORT           = int(os.environ.get("PORT", "10000"))
 CHECK_INTERVAL = int(os.environ.get("CHECK_INTERVAL", "300"))
 
-NAATI_URL       = "https://www.naati.com.au/test-date/"
-TEST_LABEL      = "Credentialed Community Language Test"
-LANGUAGE_LABEL  = "Persian"
+NAATI_URL         = "https://www.naati.com.au/test-date/"
+TEST_LABEL        = "Credentialed Community Language Test"
+LANGUAGE_LABEL    = "Persian"
 SCRAPE_TIMEOUT_MS = 45_000
 
-MAX_WATCHED_DATES = 4
-MAX_LIST_ITEMS    = 30
-ERROR_LIMIT       = 15        # اصلاح: از ۷ به ۱۵ افزایش یافت
-ERROR_WINDOW      = 3600
-SESSION_TTL       = 900
+MAX_WATCHED_DATES  = 4
+MAX_LIST_ITEMS     = 30
+ERROR_LIMIT        = 15
+ERROR_WINDOW       = 3600
+SESSION_TTL        = 900
 MAX_ADMIN_ATTEMPTS = 3
 
 # کش نتیجه‌ی اسکرپ برای جلوگیری از فشار روی سایت
@@ -321,9 +321,7 @@ def reset_errors(chat_id):
         conn.commit()
 
 def register_error(chat_id):
-    """
-    اصلاح: پایش حذف نمی‌شود؛ فقط True برمی‌گرداند تا ادمین هشدار بگیرد.
-    """
+    """پایش حذف نمی‌شود؛ فقط خطا ثبت و در صورت عبور از حد True برمی‌گرداند."""
     now = time.time()
     with db() as conn:
         row = conn.execute(
@@ -383,22 +381,16 @@ class BrowserManager:
 browser_mgr = BrowserManager()
 
 def _make_key(it):
-    """اصلاح: کلید یکتا از مکان + تاریخ تا تداخل شهرها برطرف شود."""
+    """کلید یکتا از مکان + تاریخ تا تداخل شهرها برطرف شود."""
     return f"{it['location']}|{it['date']}"
 
 async def fetch_naati_dates():
-    """
-    اصلاح ۱: کش ۶۰ ثانیه‌ای برای کاهش فشار روی سایت.
-    اصلاح ۲: browser.get و new_context داخل try هستند.
-    اصلاح ۳: بعد از انتخاب زبان منتظر تغییر تعداد ردیف‌ها می‌مانیم.
-    """
     global _scrape_cache
     now = time.time()
     if _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
         return _scrape_cache["items"]
 
     async with scrape_lock:
-        # بررسی مجدد کش بعد از گرفتن قفل
         now = time.time()
         if _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
             return _scrape_cache["items"]
@@ -419,7 +411,6 @@ async def fetch_naati_dates():
             await page.wait_for_timeout(1000)
             await selects.nth(1).select_option(label=LANGUAGE_LABEL)
 
-            # اصلاح: منتظر می‌مانیم تا جدول واقعاً لود شود
             await page.wait_for_selector("table tbody tr", timeout=20_000)
             await page.wait_for_timeout(1500)
 
@@ -433,7 +424,6 @@ async def fetch_naati_dates():
                     "location": texts[2],
                     "date":     re.sub(r"\s+", " ", texts[3]),
                     "seats":    texts[4],
-                    "key":      f"{texts[2]}|{re.sub(r'\\s+', ' ', texts[3])}",
                 })
 
             if not items:
@@ -554,10 +544,15 @@ def format_status(monitor):
         if monitor["mode"] == "single"
         else "📌 <b>پایش چندتایی فعال است</b>"
     )
-    blocks = [
-        f"📅 <b>{esc(d)}</b>\n⏰ {esc(to_tehran_label(d))}\n💺 آخرین ظرفیت: {esc(seats)}"
-        for d, seats in monitor["dates"].items()
-    ]
+    blocks = []
+    for key, seats in monitor["dates"].items():
+        location, date = key.split("|", 1) if "|" in key else ("", key)
+        head = f"📍 {esc(location)}\n" if location else ""
+        blocks.append(
+            f"{head}📅 <b>{esc(date)}</b>\n"
+            f"⏰ {esc(to_tehran_label(date))}\n"
+            f"💺 آخرین ظرفیت: {esc(seats)}"
+        )
     return (
         f"{title}\n\n"
         + "\n\n".join(blocks)
@@ -709,7 +704,6 @@ async def cb_save_multi(cq: CallbackQuery):
 
 async def activate_monitor(cq: CallbackQuery, session, mode, chosen):
     chat_id = cq.message.chat.id
-    # اصلاح: کلید یکتا از مکان|تاریخ
     dates = {_make_key(it): it["seats"] for it in chosen}
     known = [_make_key(it) for it in session["items"]]
     await asyncio.to_thread(save_monitor, chat_id, mode, dates, known)
@@ -717,7 +711,6 @@ async def activate_monitor(cq: CallbackQuery, session, mode, chosen):
 
     blocks = []
     for it in chosen:
-        k = _make_key(it)
         blocks.append(
             f"📍 {esc(it['location'])}\n"
             f"📅 <b>{esc(it['date'])}</b>\n"
@@ -884,7 +877,6 @@ async def adm_broadcast_send(message: Message, state: FSMContext):
         except TelegramForbiddenError:
             failed += 1
         except TelegramRetryAfter as e:
-            # اصلاح: محدودیت سرعت تلگرام رعایت می‌شود
             await asyncio.sleep(e.retry_after)
             try:
                 await bot.send_message(uid, f"🔔 <b>اطلاعیه</b>\n\n{esc(text)}")
@@ -906,11 +898,10 @@ async def adm_broadcast_send(message: Message, state: FSMContext):
 def build_alert_text(changes, new_items):
     parts = ["🔔 <b>تغییر در پایش شما</b>"]
     for key, old, new in changes:
-        # کلید به شکل "مکان|تاریخ" است
-        location, date = key.split("|", 1)
+        location, date = key.split("|", 1) if "|" in key else ("", key)
+        head = f"📍 {esc(location)}\n" if location else ""
         parts.append(
-            f"📍 {esc(location)}\n"
-            f"📅 <b>{esc(date)}</b>\n"
+            f"{head}📅 <b>{esc(date)}</b>\n"
             f"⏰ {esc(to_tehran_label(date))}\n"
             f"💺 {esc(old)} ⬅️ <b>{esc(new)}</b>"
         )
@@ -958,7 +949,6 @@ async def run_monitor_cycle():
         items = await fetch_naati_dates()
     except ScrapeError as err:
         logging.warning(f"monitor cycle failed: {err.kind} - {err.detail}")
-        # اصلاح: پایش حذف نمی‌شود؛ فقط خطا ثبت می‌شود و ادمین هشدار می‌گیرد
         for m in monitors:
             over_limit = await asyncio.to_thread(register_error, m["chat_id"])
             if over_limit:
@@ -1009,14 +999,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-مشکل	اصلاح
- `python  در خط اول فایل	حذف شد
-کلید تکراری مکان+تاریخ	کلید به location\	date تغییر کرد
-پایش کاربر به خاطر خطای سایت حذف می‌شد	فقط ثبت خطا؛ پایش باقی می‌ماند
-browser.get() خارج از try	داخل try/except رفت
-wait_until="networkidle" ناپایدار	تغییر به domcontentloaded + wait_for_selector
-کش نداشت؛ هر کلیک یک اسکرپ	کش ۶۰ ثانیه‌ای اضافه شد
-TelegramRetryAfter مدیریت نمی‌شد	در broadcast مدیریت شد
-import io استفاده‌نشده	حذف شد
-show() فقط TelegramBadRequest می‌گرفت	except Exception هم اضافه شد
