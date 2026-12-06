@@ -1,5 +1,3 @@
-# -*- coding: utf-8 -*-
-
 import os
 import sys
 
@@ -45,7 +43,6 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
 logging.info("PLAYWRIGHT_BROWSERS_PATH = %s", os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
 
-
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "").strip()
 DB_PATH = os.environ.get("DB_PATH", "monitors.db")
@@ -56,11 +53,15 @@ NAATI_URL = "https://www.naati.com.au/test-date/"
 TEST_LABEL = "Credentialed Community Language Test"
 LANGUAGE_LABEL = "Persian"
 
-SCRAPE_TIMEOUT_MS = 45_000
+GOTO_TIMEOUT_MS = 45_000
+SELECT_TIMEOUT_MS = 10_000
+TABLE_TIMEOUT_MS = 10_000
 INSTALL_TIMEOUT = 600
 
 MAX_WATCHED_DATES = 4
-MAX_LIST_ITEMS = 30
+MAX_LIST_ITEMS = 20
+TELEGRAM_LIMIT = 3900
+
 ERROR_LIMIT = 15
 ERROR_WINDOW = 3600
 SESSION_TTL = 900
@@ -76,7 +77,6 @@ _missing = [k for k, v in {"BOT_TOKEN": BOT_TOKEN, "ADMIN_PASSWORD": ADMIN_PASSW
 if _missing:
     raise RuntimeError(f"Environment variable(s) not set: {', '.join(_missing)}")
 
-
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher(storage=MemoryStorage())
 
@@ -87,35 +87,32 @@ scrape_lock = asyncio.Lock()
 install_lock = asyncio.Lock()
 _browser_installed = False
 
-
 def esc(value):
     return html.escape(str(value))
-
 
 def btn(text, data):
     return InlineKeyboardButton(text=text, callback_data=data)
 
-
 def kb(rows):
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
+def clip(text, limit=TELEGRAM_LIMIT):
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "\n\n<i>…ادامه‌ی لیست به دلیل محدودیت تلگرام نمایش داده نشد.</i>"
 
 class AdminStates(StatesGroup):
     waiting_password = State()
     waiting_broadcast = State()
 
-
 flask_app = Flask(__name__)
-
 
 @flask_app.route("/")
 def health_check():
-    return "NAATI Monitor Bot is running", 200
-
+    return "NAATI Monitor Bot is Active and Running!", 200
 
 def run_flask():
     flask_app.run(host="0.0.0.0", port=PORT, use_reloader=False)
-
 
 PERSIAN_WEEKDAYS = ["دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه", "شنبه", "یکشنبه"]
 
@@ -143,7 +140,6 @@ SYDNEY_DATE_FORMATS = (
     "%d/%m/%Y %H:%M",
 )
 
-
 def parse_sydney(raw):
     clean = re.sub(r"\s+", " ", str(raw).strip()).upper()
     for fmt in SYDNEY_DATE_FORMATS:
@@ -153,20 +149,22 @@ def parse_sydney(raw):
             continue
     return None
 
-
-def to_tehran_label(raw):
-    dt = parse_sydney(raw)
+def convert_sydney_str_to_tehran_info(sydney_date_str):
+    dt = parse_sydney(sydney_date_str)
     if not dt:
+        logging.warning("Could not parse Sydney date: %s", sydney_date_str)
         return "ساعت تهران نامشخص"
+
     local = dt.astimezone(ZoneInfo("Asia/Tehran"))
     jd = jdatetime.date.fromgregorian(date=local.date())
-    weekday = PERSIAN_WEEKDAYS[local.weekday()]
-    return f"{weekday} {jd.day} {PERSIAN_MONTHS[jd.month - 1]} {jd.year} - ساعت {local:%H:%M} (تهران)"
+    weekday_name = PERSIAN_WEEKDAYS[local.weekday()]
+    month_name = PERSIAN_MONTHS[jd.month - 1]
+    time_str = local.strftime("%H:%M")
 
+    return f"{weekday_name} {jd.day} {month_name} {jd.year} - ساعت {time_str} (تهران)"
 
 def db():
     return closing(sqlite3.connect(DB_PATH, timeout=30))
-
 
 def init_db():
     with db() as conn:
@@ -205,7 +203,6 @@ def init_db():
         )
         conn.commit()
 
-
 def register_user(user):
     if not user:
         return
@@ -216,11 +213,9 @@ def register_user(user):
         )
         conn.commit()
 
-
 def count_users():
     with db() as conn:
         return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
-
 
 def list_users(limit=None):
     sql = "SELECT user_id, username, full_name, joined_at FROM users ORDER BY joined_at DESC"
@@ -229,11 +224,9 @@ def list_users(limit=None):
             return conn.execute(sql + " LIMIT ?", (limit,)).fetchall()
         return conn.execute(sql).fetchall()
 
-
 def all_user_ids():
     with db() as conn:
         return [r[0] for r in conn.execute("SELECT user_id FROM users").fetchall()]
-
 
 def is_admin(user_id):
     with db() as conn:
@@ -243,12 +236,10 @@ def is_admin(user_id):
         ).fetchone()
     return bool(row)
 
-
 def is_blocked_admin(user_id):
     with db() as conn:
         row = conn.execute("SELECT is_blocked FROM admins WHERE user_id = ?", (user_id,)).fetchone()
     return bool(row and row[0])
-
 
 def check_admin_password(user_id, password):
     with db() as conn:
@@ -272,12 +263,10 @@ def check_admin_password(user_id, password):
         conn.commit()
         return False
 
-
 def admin_attempts_left(user_id):
     with db() as conn:
         row = conn.execute("SELECT failed_attempts FROM admins WHERE user_id = ?", (user_id,)).fetchone()
     return MAX_ADMIN_ATTEMPTS - (row[0] if row else 0)
-
 
 def _row_to_monitor(chat_id, row):
     return {
@@ -287,7 +276,6 @@ def _row_to_monitor(chat_id, row):
         "known": json.loads(row[2]),
     }
 
-
 def get_monitor(chat_id):
     with db() as conn:
         row = conn.execute(
@@ -296,12 +284,10 @@ def get_monitor(chat_id):
         ).fetchone()
     return _row_to_monitor(chat_id, row) if row else None
 
-
 def list_monitors():
     with db() as conn:
         rows = conn.execute("SELECT chat_id, mode, dates_json, known_json FROM monitors").fetchall()
     return [_row_to_monitor(r[0], r[1:]) for r in rows]
-
 
 def save_monitor(chat_id, mode, dates, known):
     with db() as conn:
@@ -318,7 +304,6 @@ def save_monitor(chat_id, mode, dates, known):
         )
         conn.commit()
 
-
 def update_monitor(chat_id, dates, known):
     with db() as conn:
         conn.execute(
@@ -331,23 +316,19 @@ def update_monitor(chat_id, dates, known):
         )
         conn.commit()
 
-
 def delete_monitor(chat_id):
     with db() as conn:
         conn.execute("DELETE FROM monitors WHERE chat_id = ?", (chat_id,))
         conn.commit()
-
 
 def clear_all_monitors():
     with db() as conn:
         conn.execute("DELETE FROM monitors")
         conn.commit()
 
-
 def monitor_rows():
     with db() as conn:
         return conn.execute("SELECT chat_id, mode, dates_json FROM monitors").fetchall()
-
 
 def reset_errors(chat_id):
     with db() as conn:
@@ -356,7 +337,6 @@ def reset_errors(chat_id):
             (chat_id,),
         )
         conn.commit()
-
 
 def register_error(chat_id):
     now = time.time()
@@ -384,13 +364,11 @@ def register_error(chat_id):
 
     return count >= ERROR_LIMIT
 
-
 class ScrapeError(Exception):
     def __init__(self, kind, detail):
         super().__init__(detail)
         self.kind = kind
         self.detail = str(detail)[:500]
-
 
 SCRAPE_ERROR_HINTS = {
     "timeout": "سایت NAATI در زمان مقرر پاسخ نداد.",
@@ -400,6 +378,45 @@ SCRAPE_ERROR_HINTS = {
     "unknown": "خطای نامشخص در دریافت اطلاعات.",
 }
 
+class StatusTracker:
+    """نمایش زنده‌ی مراحل بررسی سایت NAATI داخل یک پیام تلگرام."""
+
+    def __init__(self, message: Message):
+        self.message = message
+        self.steps = []
+
+    async def update(self, step_text, status="in_progress", error_msg=None):
+        if status == "in_progress":
+            self.steps.append(f"⏳ {step_text}")
+        elif status == "success":
+            if self.steps:
+                self.steps[-1] = f"✅ {step_text}"
+        elif status == "failed":
+            if self.steps:
+                self.steps[-1] = f"❌ {step_text}"
+            if error_msg:
+                safe_err = esc(str(error_msg)[:250])
+                self.steps.append(f"\n⚠️ علت خطا:\n{safe_err}")
+
+        full_text = (
+            "⚙️ <b>وضعیت پردازش:</b>\n"
+            "<i>(این عملیات ممکن است حدود ۱ دقیقه زمان ببرد، لطفاً منتظر بمانید...)</i>\n\n"
+            + "\n".join(self.steps)
+        )
+
+        try:
+            await self.message.edit_text(clip(full_text))
+        except TelegramBadRequest as err:
+            if "not modified" not in str(err).lower():
+                logging.error("Error updating tracker message: %s", err)
+        except Exception as err:
+            logging.error("Error updating tracker message: %s", err)
+
+    async def delete_status_message(self):
+        try:
+            await self.message.delete()
+        except Exception:
+            pass
 
 async def ensure_browser_installed(force=False):
     global _browser_installed
@@ -435,82 +452,19 @@ async def ensure_browser_installed(force=False):
             return False
 
         output = (out or b"").decode("utf-8", "ignore")
-        tail = output[-1200:]
 
         if proc.returncode == 0:
             _browser_installed = True
             logging.info("Chromium is ready.")
             return True
 
-        logging.error("Playwright install failed with code %s: %s", proc.returncode, tail)
+        logging.error("Playwright install failed with code %s: %s", proc.returncode, output[-1200:])
         return False
-
-
-class BrowserManager:
-    def __init__(self):
-        self._pw = None
-        self._browser = None
-
-    async def _launch(self):
-        return await self._pw.chromium.launch(
-            headless=True,
-            args=[
-                "--no-sandbox",
-                "--disable-setuid-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-gpu",
-                "--disable-extensions",
-                "--disable-background-networking",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-            ],
-        )
-
-    async def get(self):
-        if self._browser and self._browser.is_connected():
-            return self._browser
-
-        if self._pw is None:
-            self._pw = await async_playwright().start()
-
-        try:
-            self._browser = await self._launch()
-            return self._browser
-        except PlaywrightError as err:
-            err_text = str(err)
-            if "Executable doesn't exist" not in err_text and "executable doesn't exist" not in err_text.lower():
-                raise
-
-            logging.warning("Chromium executable is missing. Installing now...")
-            ok = await ensure_browser_installed(force=True)
-            if not ok:
-                raise ScrapeError("browser", "Chromium install failed") from err
-
-            self._browser = await self._launch()
-            return self._browser
-
-    async def close(self):
-        try:
-            if self._browser:
-                await self._browser.close()
-        except Exception:
-            pass
-
-        try:
-            if self._pw:
-                await self._pw.stop()
-        except Exception:
-            pass
-
-
-browser_mgr = BrowserManager()
-
 
 def make_key(item):
     location = str(item.get("location", "")).strip()
     date = str(item.get("date", "")).strip()
     return f"{location}|{date}"
-
 
 def split_key(key):
     if "|" in key:
@@ -518,103 +472,173 @@ def split_key(key):
         return location, date
     return "", key
 
+async def _scrape_once(tracker: StatusTracker = None):
+    """
+    همان روند اسکرپی که در نسخه‌ی کاری ربات جواب می‌داد:
+    مرورگر تازه، networkidle، انتخاب نوع آزمون، انتخاب زبان، خواندن جدول.
+    """
+    async with async_playwright() as p:
+        if tracker:
+            await tracker.update("شروع فرآیند بررسی سایت ناتی", "in_progress")
 
-async def fetch_naati_dates():
-    global _scrape_cache
-
-    now = time.time()
-    if _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
-        return _scrape_cache["items"]
-
-    async with scrape_lock:
-        now = time.time()
-        if _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
-            return _scrape_cache["items"]
+        browser = None
+        context = None
 
         try:
-            browser = await browser_mgr.get()
+            browser = await p.chromium.launch(
+                headless=True,
+                args=[
+                    "--no-sandbox",
+                    "--disable-setuid-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-gpu",
+                ],
+            )
             context = await browser.new_context()
-        except ScrapeError:
-            raise
-        except Exception as err:
-            raise ScrapeError("network", err) from err
-
-        try:
             page = await context.new_page()
-            await page.goto(NAATI_URL, wait_until="domcontentloaded", timeout=SCRAPE_TIMEOUT_MS)
+
+            if tracker:
+                await tracker.update("شروع فرآیند بررسی سایت ناتی", "success")
+                await tracker.update("شروع پردازش", "in_progress")
+
+            await page.goto(NAATI_URL, wait_until="networkidle", timeout=GOTO_TIMEOUT_MS)
+
+            if tracker:
+                await tracker.update("شروع پردازش", "success")
+                await tracker.update("پردازش ظرفیت‌ها", "in_progress")
 
             selects = page.locator("select")
-            await selects.nth(0).wait_for(timeout=15_000)
-
+            await selects.nth(0).wait_for(timeout=SELECT_TIMEOUT_MS)
             await selects.nth(0).select_option(label=TEST_LABEL)
             await page.wait_for_timeout(1000)
 
+            if tracker:
+                await tracker.update("پردازش ظرفیت‌ها", "success")
+                await tracker.update("تبدیل تاریخ و فارسی سازی ظرفیت‌ها", "in_progress")
+
             await selects.nth(1).select_option(label=LANGUAGE_LABEL)
-            await page.wait_for_selector("table tbody tr", timeout=20_000)
             await page.wait_for_timeout(1500)
 
-            items = []
+            if tracker:
+                await tracker.update("تبدیل تاریخ و فارسی سازی ظرفیت‌ها", "success")
+                await tracker.update("آماده سازی نتایج جهت نمایش", "in_progress")
 
+            await page.wait_for_selector("table tbody tr", timeout=TABLE_TIMEOUT_MS)
             rows = await page.query_selector_all("table tbody tr")
+
+            all_dates = []
+
             for row in rows:
                 cells = await row.query_selector_all("td")
                 if len(cells) < 5:
                     continue
 
-                texts = [(await cell.inner_text()).strip() for cell in cells[:5]]
+                test_type = (await cells[0].inner_text()).strip()
+                lang = (await cells[1].inner_text()).strip()
+                loc = (await cells[2].inner_text()).strip()
+                raw_date = re.sub(r"\s+", " ", (await cells[3].inner_text()).strip().replace("\n", " "))
+                seats = (await cells[4].inner_text()).strip()
 
-                location = texts[2]
-                date = re.sub(r"\s+", " ", texts[3])
-                seats = texts[4]
-
-                if not date:
+                if not raw_date:
                     continue
 
-                items.append(
+                all_dates.append(
                     {
-                        "location": location,
-                        "date": date,
+                        "test_type": test_type,
+                        "language": lang,
+                        "location": loc,
+                        "date": raw_date,
                         "seats": seats,
                     }
                 )
 
-            if not items:
+            if not all_dates:
                 raise ScrapeError("structure", "جدول تاریخ‌ها خالی بود")
 
-            _scrape_cache = {"ts": time.time(), "items": items}
-            return items
+            if tracker:
+                await tracker.update("آماده سازی نتایج جهت نمایش", "success")
 
-        except ScrapeError:
+            return all_dates
+
+        except ScrapeError as err:
+            if tracker:
+                last_step = tracker.steps[-1].replace("⏳ ", "").replace("❌ ", "") if tracker.steps else "پردازش"
+                await tracker.update(last_step, "failed", err.detail)
             raise
         except PlaywrightTimeout as err:
+            if tracker:
+                last_step = tracker.steps[-1].replace("⏳ ", "").replace("❌ ", "") if tracker.steps else "پردازش"
+                await tracker.update(last_step, "failed", str(err))
             raise ScrapeError("timeout", err) from err
         except PlaywrightError as err:
+            err_text = str(err)
+            if "xecutable doesn't exist" in err_text:
+                raise
+            if tracker:
+                last_step = tracker.steps[-1].replace("⏳ ", "").replace("❌ ", "") if tracker.steps else "پردازش"
+                await tracker.update(last_step, "failed", err_text)
             raise ScrapeError("network", err) from err
         except Exception as err:
+            logging.error("Error fetching data: %s", err)
+            if tracker:
+                last_step = tracker.steps[-1].replace("⏳ ", "").replace("❌ ", "") if tracker.steps else "پردازش"
+                await tracker.update(last_step, "failed", str(err))
             raise ScrapeError("unknown", err) from err
         finally:
             try:
-                await context.close()
+                if context:
+                    await context.close()
+            except Exception:
+                pass
+            try:
+                if browser:
+                    await browser.close()
             except Exception:
                 pass
 
+async def fetch_naati_dates(tracker: StatusTracker = None, use_cache=True):
+    global _scrape_cache
 
-def scrape_error_text(err):
+    now = time.time()
+    if use_cache and _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
+        return _scrape_cache["items"]
+
+    async with scrape_lock:
+        now = time.time()
+        if use_cache and _scrape_cache["items"] and now - _scrape_cache["ts"] < CACHE_TTL:
+            return _scrape_cache["items"]
+
+        try:
+            items = await _scrape_once(tracker)
+        except PlaywrightError as err:
+            if "xecutable doesn't exist" not in str(err):
+                raise ScrapeError("network", err) from err
+
+            logging.warning("Chromium executable is missing. Installing now...")
+            ok = await ensure_browser_installed(force=True)
+            if not ok:
+                raise ScrapeError("browser", "Chromium install failed") from err
+
+            items = await _scrape_once(tracker)
+
+        _scrape_cache = {"ts": time.time(), "items": items}
+        return items
+
+def scrape_error_text(err: ScrapeError):
     return (
-        "❌ <b>خطا در دریافت اطلاعات از NAATI</b>\n\n"
-        f"{SCRAPE_ERROR_HINTS.get(err.kind, SCRAPE_ERROR_HINTS['unknown'])}\n"
-        f"<i>جزئیات: {esc(err.detail)}</i>"
+        "❌ <b>خطا در برقراری ارتباط با سایت NAATI!</b>\n\n"
+        f"{SCRAPE_ERROR_HINTS.get(err.kind, SCRAPE_ERROR_HINTS['unknown'])}\n\n"
+        f"⚠️ علت خطا:\n<i>{esc(err.detail[:250])}</i>"
     )
 
-
-MAIN_TEXT = (
+MAIN_MENU_TEXT = (
     "🤖 <b>دستیار هوشمند پایش آزمون NAATI CCL</b>\n\n"
     "<b>امکانات ربات:</b>\n"
-    "• دریافت زنده‌ی تاریخ‌های فعال آزمون فارسی\n"
-    "• پایش یک تاریخ خاص (حالت تکی)\n"
-    "• پایش همزمان تا ۴ تاریخ (حالت چندتایی)\n"
-    "• اعلام فوری تغییر ظرفیت و باز شدن تاریخ‌های جدید\n\n"
-    "برای شروع، روی دکمه‌ی زیر بزنید:"
+    "• دریافت زنده تاریخ‌های فعال آزمون فارسی\n"
+    "• پایش یک تاریخ خاص همراه با اعلام تاریخ‌های جدید\n"
+    "• پایش همزمان چندین تاریخ (تا ۴ تاریخ)\n"
+    "• پایش اتوماتیک و ارسال آنی هشدار تغییر ظرفیت\n\n"
+    "جهت شروع، روی دکمه استخراج و انتخاب تاریخ کلیک کنید:"
 )
 
 CHANNEL_PROMO = (
@@ -623,6 +647,11 @@ CHANNEL_PROMO = (
     f"👈 {CHANNEL_USERNAME}"
 )
 
+PROCESSING_TEXT = (
+    "⚙️ <b>وضعیت پردازش:</b>\n"
+    "<i>(این عملیات ممکن است حدود ۱ دقیقه زمان ببرد، لطفاً منتظر بمانید...)</i>\n\n"
+    "⏳ شروع فرآیند بررسی"
+)
 
 async def build_main_menu(chat_id):
     has_monitor = (await asyncio.to_thread(get_monitor, chat_id)) is not None
@@ -630,28 +659,33 @@ async def build_main_menu(chat_id):
     rows = []
 
     if has_monitor:
-        rows.append([btn("📊 وضعیت پایش فعال", "status")])
-        rows.append([btn("⛔ لغو پایش", "stop")])
+        rows.append([btn("📊 مشاهده وضعیت پایش فعال", "status")])
+        rows.append([btn("⛔ لغو پایش فعلی", "stop")])
 
-    rows.append([btn("🔍 دریافت تاریخ‌ها از NAATI", "list")])
+    rows.append([btn("🔍 استخراج و انتخاب تاریخ از NAATI", "list")])
 
     return kb(rows)
-
 
 def back_kb():
     return kb([[btn("🏠 منوی اصلی", "home")]])
 
-
-def retry_kb():
+def status_kb():
     return kb(
         [
-            [btn("🔄 تلاش مجدد", "list")],
+            [btn("📊 وضعیت پایش من", "status")],
             [btn("🏠 منوی اصلی", "home")],
         ]
     )
 
+def error_retry_kb():
+    return kb(
+        [
+            [btn("🔄 تلاش مجدد بارگذاری درخواست", "list")],
+            [btn("🏠 منوی اصلی", "home")],
+        ]
+    )
 
-def list_kb():
+def mode_selection_kb():
     return kb(
         [
             [btn("🎯 انتخاب تکی", "mode:single")],
@@ -661,34 +695,35 @@ def list_kb():
         ]
     )
 
+def results_text(items):
+    msg = "🗓️ <b>تاریخ‌های فعال آزمون CCL فارسی در سایت:</b>\n\n"
 
-def list_text(items):
-    lines = ["🗓️ <b>تاریخ‌های فعال آزمون CCL فارسی:</b>\n"]
-
-    for i, item in enumerate(items[:MAX_LIST_ITEMS], 1):
-        lines.append(
-            f"{i}. 📍 {esc(item['location'])} | 📅 {esc(item['date'])} | 💺 {esc(item['seats'])}"
+    for idx, item in enumerate(items[:MAX_LIST_ITEMS], 1):
+        tehran_time_info = convert_sydney_str_to_tehran_info(item["date"])
+        msg += (
+            f"{idx}. 📍 {esc(item['location'])} | "
+            f"📅 {esc(item['date'])} | "
+            f"💺 {esc(item['seats'])}\n"
+            f"    ⏰ <i>{esc(tehran_time_info)}</i>\n\n"
         )
 
     if len(items) > MAX_LIST_ITEMS:
-        lines.append(f"\n… و {len(items) - MAX_LIST_ITEMS} تاریخ دیگر")
+        msg += f"… و {len(items) - MAX_LIST_ITEMS} تاریخ دیگر\n\n"
 
-    lines.append("\n👇 <b>نحوه‌ی پایش را انتخاب کنید:</b>")
-    lines.append("\n" + CHANNEL_PROMO)
+    msg += "👇 <b>لطفاً نحوه پایش را مشخص کنید:</b>\n\n"
+    msg += CHANNEL_PROMO
 
-    return "\n".join(lines)
-
+    return clip(msg)
 
 def picker_text(mode):
     if mode == "single":
-        return "🎯 <b>یک تاریخ را برای پایش انتخاب کنید:</b>"
+        return "🎯 <b>یک تاریخ را جهت پایش تکی انتخاب کنید:</b>"
 
     return (
         f"📌 <b>حداکثر {MAX_WATCHED_DATES} تاریخ را انتخاب کنید</b>\n"
         "با هر بار زدن، تاریخ تیک می‌خورد یا برداشته می‌شود. "
-        "در آخر دکمه‌ی «ثبت پایش» را بزنید."
+        "در پایان دکمه‌ی «ثبت پایش» را بزنید."
     )
-
 
 def picker_kb(session):
     rows = []
@@ -714,32 +749,34 @@ def picker_kb(session):
 
     return kb(rows)
 
-
 def format_status(monitor):
     if not monitor:
         return "ℹ️ شما در حال حاضر هیچ پایش فعالی ندارید."
 
-    title = "🎯 <b>پایش تکی فعال است</b>" if monitor["mode"] == "single" else "📌 <b>پایش چندتایی فعال است</b>"
+    title = (
+        "🎯 <b>پایش تکی فعال است:</b>"
+        if monitor["mode"] == "single"
+        else "📌 <b>پایش چندتایی فعال است:</b>"
+    )
 
     blocks = []
 
     for key, seats in monitor["dates"].items():
         location, date = split_key(key)
-        location_line = f"📍 {esc(location)}\n" if location else ""
+        location_line = f"📍 <b>محل:</b> {esc(location)}\n" if location else ""
 
         blocks.append(
             f"{location_line}"
-            f"📅 <b>{esc(date)}</b>\n"
-            f"⏰ {esc(to_tehran_label(date))}\n"
-            f"💺 آخرین ظرفیت: {esc(seats)}"
+            f"📅 <b>تاریخ (سیدنی):</b> {esc(date)}\n"
+            f"⏰ <b>معادل تهران:</b> {esc(convert_sydney_str_to_tehran_info(date))}\n"
+            f"💺 <b>آخرین ظرفیت ثبت‌شده:</b> {esc(seats)}"
         )
 
-    return (
+    return clip(
         f"{title}\n\n"
         + "\n\n".join(blocks)
-        + "\n\n🔔 هشدار در صورت تغییر ظرفیت یا باز شدن تاریخ جدید."
+        + "\n\n🔔 <b>شرط هشدار:</b> تغییر ظرفیت این تاریخ‌ها یا باز شدن تاریخ‌های جدید در سایت."
     )
-
 
 def admin_panel_kb():
     return kb(
@@ -752,10 +789,8 @@ def admin_panel_kb():
         ]
     )
 
-
 def admin_back_kb():
     return kb([[btn("🔙 بازگشت به پنل", "adm:panel")]])
-
 
 def get_session(chat_id):
     session = sessions.get(chat_id)
@@ -765,7 +800,6 @@ def get_session(chat_id):
         return None
 
     return session
-
 
 async def show(message, text, markup=None):
     try:
@@ -782,33 +816,34 @@ async def show(message, text, markup=None):
         except Exception:
             pass
 
+async def safe_delete(message):
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
 @dp.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     await asyncio.to_thread(register_user, message.from_user)
     sessions.pop(message.chat.id, None)
-    await message.answer(MAIN_TEXT, reply_markup=await build_main_menu(message.chat.id))
-
+    await message.answer(MAIN_MENU_TEXT, reply_markup=await build_main_menu(message.chat.id))
 
 @dp.callback_query(F.data == "home")
 async def cb_home(cq: CallbackQuery):
     await cq.answer()
     sessions.pop(cq.message.chat.id, None)
-    await show(cq.message, MAIN_TEXT, await build_main_menu(cq.message.chat.id))
-
+    await show(cq.message, MAIN_MENU_TEXT, await build_main_menu(cq.message.chat.id))
 
 @dp.callback_query(F.data == "noop")
 async def cb_noop(cq: CallbackQuery):
     await cq.answer("ابتدا حداقل یک تاریخ انتخاب کنید.", show_alert=True)
 
-
 @dp.callback_query(F.data == "status")
 async def cb_status(cq: CallbackQuery):
     await cq.answer()
     monitor = await asyncio.to_thread(get_monitor, cq.message.chat.id)
-    await show(cq.message, format_status(monitor), back_kb())
-
+    await show(cq.message, format_status(monitor), status_kb())
 
 @dp.callback_query(F.data == "stop")
 async def cb_stop(cq: CallbackQuery):
@@ -821,10 +856,9 @@ async def cb_stop(cq: CallbackQuery):
 
     await show(
         cq.message,
-        "✅ <b>پایش شما با موفقیت متوقف شد.</b>\n\n" + MAIN_TEXT,
+        "✅ <b>پایش شما با موفقیت متوقف شد.</b>\n\n" + MAIN_MENU_TEXT,
         await build_main_menu(chat_id),
     )
-
 
 @dp.callback_query(F.data == "list")
 async def cb_list(cq: CallbackQuery):
@@ -832,16 +866,20 @@ async def cb_list(cq: CallbackQuery):
 
     chat_id = cq.message.chat.id
 
-    wait_msg = await cq.message.answer(
-        "⏳ در حال دریافت تاریخ‌ها از سایت NAATI...\n<i>ممکن است تا یک دقیقه طول بکشد.</i>"
-    )
+    status_msg = await cq.message.answer(PROCESSING_TEXT)
+    tracker = StatusTracker(status_msg)
 
     try:
-        items = await fetch_naati_dates()
+        items = await fetch_naati_dates(tracker, use_cache=False)
     except ScrapeError as err:
         logging.warning("manual fetch failed: %s - %s", err.kind, err.detail)
-        await show(wait_msg, scrape_error_text(err), retry_kb())
+        await asyncio.sleep(2)
+        await tracker.delete_status_message()
+        await cq.message.answer(scrape_error_text(err), reply_markup=error_retry_kb())
         return
+
+    await tracker.delete_status_message()
+    await safe_delete(cq.message)
 
     sessions[chat_id] = {
         "ts": time.time(),
@@ -850,16 +888,15 @@ async def cb_list(cq: CallbackQuery):
         "selected": [],
     }
 
-    await show(wait_msg, list_text(items), list_kb())
-
+    await bot.send_message(chat_id, results_text(items), reply_markup=mode_selection_kb())
 
 @dp.callback_query(F.data.startswith("mode:"))
 async def cb_mode(cq: CallbackQuery):
     session = get_session(cq.message.chat.id)
 
     if not session:
-        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
-        await show(cq.message, "⚠️ اطلاعات این لیست منقضی شده است.", retry_kb())
+        await cq.answer("اطلاعات منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        await show(cq.message, "⚠️ اطلاعات منقضی شده، لطفاً دوباره دریافت لیست را بزنید.", error_retry_kb())
         return
 
     session["mode"] = cq.data.split(":", 1)[1]
@@ -868,13 +905,12 @@ async def cb_mode(cq: CallbackQuery):
     await cq.answer()
     await show(cq.message, picker_text(session["mode"]), picker_kb(session))
 
-
 @dp.callback_query(F.data.startswith("pick:"))
 async def cb_pick_single(cq: CallbackQuery):
     session = get_session(cq.message.chat.id)
 
     if not session:
-        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        await cq.answer("اطلاعات منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
         return
 
     try:
@@ -886,13 +922,12 @@ async def cb_pick_single(cq: CallbackQuery):
     await cq.answer()
     await activate_monitor(cq, session, "single", [chosen])
 
-
 @dp.callback_query(F.data.startswith("tog:"))
 async def cb_toggle_multi(cq: CallbackQuery):
     session = get_session(cq.message.chat.id)
 
     if not session:
-        await cq.answer("لیست منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
+        await cq.answer("اطلاعات منقضی شده؛ دوباره دریافت کنید.", show_alert=True)
         return
 
     try:
@@ -915,20 +950,18 @@ async def cb_toggle_multi(cq: CallbackQuery):
 
     await show(cq.message, picker_text("multi"), picker_kb(session))
 
-
 @dp.callback_query(F.data == "save")
 async def cb_save_multi(cq: CallbackQuery):
     session = get_session(cq.message.chat.id)
 
     if not session or not session["selected"]:
-        await cq.answer("لیست منقضی شده یا تاریخی انتخاب نشده.", show_alert=True)
+        await cq.answer("اطلاعات منقضی شده یا تاریخی انتخاب نشده.", show_alert=True)
         return
 
     chosen = [session["items"][i] for i in session["selected"]]
 
     await cq.answer()
     await activate_monitor(cq, session, "multi", chosen)
-
 
 async def activate_monitor(cq: CallbackQuery, session, mode, chosen):
     chat_id = cq.message.chat.id
@@ -939,24 +972,25 @@ async def activate_monitor(cq: CallbackQuery, session, mode, chosen):
     await asyncio.to_thread(save_monitor, chat_id, mode, dates, known)
     sessions.pop(chat_id, None)
 
+    title = "✅ <b>پایش تکی با موفقیت فعال شد!</b>" if mode == "single" else "✅ <b>پایش چندتایی با موفقیت فعال شد!</b>"
+
     blocks = []
 
     for item in chosen:
         blocks.append(
-            f"📍 {esc(item['location'])}\n"
-            f"📅 <b>{esc(item['date'])}</b>\n"
-            f"⏰ {esc(to_tehran_label(item['date']))}\n"
-            f"💺 ظرفیت فعلی: {esc(item['seats'])}"
+            f"📍 <b>محل:</b> {esc(item['location'])}\n"
+            f"📅 <b>تاریخ:</b> {esc(item['date'])}\n"
+            f"⏰ <b>ساعت تهران:</b> {esc(convert_sydney_str_to_tehran_info(item['date']))}\n"
+            f"💺 <b>ظرفیت فعلی:</b> {esc(item['seats'])}"
         )
 
     text = (
-        "✅ <b>پایش با موفقیت فعال شد!</b>\n\n"
+        f"{title}\n\n"
         + "\n\n".join(blocks)
         + "\n\n🔔 هر تغییر ظرفیت یا باز شدن تاریخ جدید، بلافاصله برایتان ارسال می‌شود."
     )
 
-    await show(cq.message, text, back_kb())
-
+    await show(cq.message, clip(text), status_kb())
 
 @dp.message(Command("admin"))
 async def cmd_admin(message: Message, state: FSMContext):
@@ -974,12 +1008,10 @@ async def cmd_admin(message: Message, state: FSMContext):
     await state.set_state(AdminStates.waiting_password)
     await message.answer("🔐 رمز عبور پنل ادمین را وارد کنید:\n<i>برای لغو: /cancel</i>")
 
-
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("لغو شد.", reply_markup=await build_main_menu(message.chat.id))
-
 
 @dp.message(AdminStates.waiting_password, F.text)
 async def admin_password_input(message: Message, state: FSMContext):
@@ -1006,13 +1038,11 @@ async def admin_password_input(message: Message, state: FSMContext):
     else:
         await message.answer(f"❌ رمز اشتباه است. {left} تلاش باقی مانده.")
 
-
 async def admin_guard(cq: CallbackQuery):
     if not await asyncio.to_thread(is_admin, cq.from_user.id):
         await cq.answer("دسترسی ندارید.", show_alert=True)
         return False
     return True
-
 
 @dp.callback_query(F.data == "adm:panel")
 async def adm_panel(cq: CallbackQuery, state: FSMContext):
@@ -1023,13 +1053,11 @@ async def adm_panel(cq: CallbackQuery, state: FSMContext):
     await cq.answer()
     await show(cq.message, "🛠 <b>پنل ادمین</b>", admin_panel_kb())
 
-
 @dp.callback_query(F.data == "adm:exit")
 async def adm_exit(cq: CallbackQuery, state: FSMContext):
     await state.clear()
     await cq.answer()
-    await show(cq.message, MAIN_TEXT, await build_main_menu(cq.message.chat.id))
-
+    await show(cq.message, MAIN_MENU_TEXT, await build_main_menu(cq.message.chat.id))
 
 @dp.callback_query(F.data == "adm:stats")
 async def adm_stats(cq: CallbackQuery):
@@ -1056,8 +1084,7 @@ async def adm_stats(cq: CallbackQuery):
     if users_total > len(recent):
         lines.append("\n<i>برای لیست کامل روی «لیست کاربران (فایل)» بزنید.</i>")
 
-    await show(cq.message, "\n".join(lines), admin_back_kb())
-
+    await show(cq.message, clip("\n".join(lines)), admin_back_kb())
 
 @dp.callback_query(F.data == "adm:users_file")
 async def adm_users_file(cq: CallbackQuery):
@@ -1082,7 +1109,6 @@ async def adm_users_file(cq: CallbackQuery):
 
     await cq.message.answer_document(doc, caption=f"👥 کل کاربران: {len(rows)}", reply_markup=admin_back_kb())
 
-
 @dp.callback_query(F.data == "adm:clear")
 async def adm_clear_ask(cq: CallbackQuery):
     if not await admin_guard(cq):
@@ -1101,7 +1127,6 @@ async def adm_clear_ask(cq: CallbackQuery):
         ),
     )
 
-
 @dp.callback_query(F.data == "adm:clear_yes")
 async def adm_clear_yes(cq: CallbackQuery):
     if not await admin_guard(cq):
@@ -1110,7 +1135,6 @@ async def adm_clear_yes(cq: CallbackQuery):
     await asyncio.to_thread(clear_all_monitors)
     await cq.answer("پاک شد")
     await show(cq.message, "✅ همه‌ی پایش‌ها پاک شدند.", admin_back_kb())
-
 
 @dp.callback_query(F.data == "adm:broadcast")
 async def adm_broadcast_ask(cq: CallbackQuery, state: FSMContext):
@@ -1125,7 +1149,6 @@ async def adm_broadcast_ask(cq: CallbackQuery, state: FSMContext):
         "📢 متن نوتیفیکیشن همگانی را بفرستید.\n<i>برای لغو: /cancel</i>",
         admin_back_kb(),
     )
-
 
 @dp.message(AdminStates.waiting_broadcast, F.text)
 async def adm_broadcast_send(message: Message, state: FSMContext):
@@ -1164,7 +1187,6 @@ async def adm_broadcast_send(message: Message, state: FSMContext):
         reply_markup=admin_back_kb(),
     )
 
-
 def build_alert_text(changes, new_items):
     parts = ["🔔 <b>تغییر در پایش شما</b>"]
 
@@ -1175,7 +1197,7 @@ def build_alert_text(changes, new_items):
         parts.append(
             f"{location_line}"
             f"📅 <b>{esc(date)}</b>\n"
-            f"⏰ {esc(to_tehran_label(date))}\n"
+            f"⏰ {esc(convert_sydney_str_to_tehran_info(date))}\n"
             f"💺 {esc(old)} ⬅️ <b>{esc(new)}</b>"
         )
 
@@ -1185,11 +1207,10 @@ def build_alert_text(changes, new_items):
         for item in new_items[:10]:
             parts.append(
                 f"• 📍 {esc(item['location'])} | {esc(item['date'])} | 💺 {esc(item['seats'])}\n"
-                f"  ⏰ {esc(to_tehran_label(item['date']))}"
+                f"  ⏰ {esc(convert_sydney_str_to_tehran_info(item['date']))}"
             )
 
-    return "\n\n".join(parts)
-
+    return clip("\n\n".join(parts))
 
 async def process_monitor(monitor, current):
     chat_id = monitor["chat_id"]
@@ -1219,7 +1240,6 @@ async def process_monitor(monitor, current):
 
     await asyncio.to_thread(update_monitor, chat_id, dates, list(current.keys()))
 
-
 async def run_monitor_cycle():
     monitors = await asyncio.to_thread(list_monitors)
 
@@ -1244,7 +1264,6 @@ async def run_monitor_cycle():
         await asyncio.to_thread(reset_errors, monitor["chat_id"])
         await process_monitor(monitor, current)
 
-
 async def monitor_loop():
     await asyncio.sleep(20)
 
@@ -1256,19 +1275,16 @@ async def monitor_loop():
 
         await asyncio.sleep(CHECK_INTERVAL)
 
-
 @dp.error()
 async def on_error(event: ErrorEvent):
     logging.exception("Unhandled error: %s", event.exception)
     return True
-
 
 def start_task(coro):
     task = asyncio.create_task(coro)
     background_tasks.add(task)
     task.add_done_callback(background_tasks.discard)
     return task
-
 
 async def main():
     init_db()
@@ -1284,9 +1300,7 @@ async def main():
     try:
         await dp.start_polling(bot)
     finally:
-        await browser_mgr.close()
         await bot.session.close()
-
 
 if __name__ == "__main__":
     asyncio.run(main())
