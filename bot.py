@@ -1,3 +1,28 @@
+علت خطا
+
+پیام خطا این بود: Executable doesn't exist at /opt/render/.cache/ms-playwright/...
+
+دستور playwright install در زمان build مرورگر را در /opt/render/.cache نصب می‌کند. Render فقط پوشه‌ی /opt/render/project/src را به زمان اجرا می‌برد، پس ربات موقع اجرا مرورگری پیدا نمی‌کند.
+
+تغییرات این نسخه
+
+• مسیر نصب مرورگر به پوشه‌ی .pw-browsers داخل خود پروژه منتقل شد. این کار با PLAYWRIGHT_BROWSERS_PATH و قبل از ایمپورت Playwright انجام می‌شود.
+• ربات هنگام روشن شدن Chromium را بررسی می‌کند و اگر نصب نباشد، خودش نصبش می‌کند. اولین بار حدود ۱ تا ۲ دقیقه طول می‌کشد و دفعه‌های بعد چند ثانیه.
+• اگر وسط کار خطای «Executable doesn't exist» پیش بیاید، ربات مرورگر را دوباره نصب می‌کند و یک بار دیگر امتحان می‌کند.
+• برای وقتی که مرورگر هنوز در حال نصب است، پیام خطای مخصوص «مرورگر در حال آماده‌سازی» اضافه شد.
+
+تنظیم Render (یک بار)
+
+1. در Settings، مقدار Build Command را این بگذار:
+   pip install -r requirements.txt && python -m playwright install chromium
+   از --with-deps استفاده نکن، چون روی Render دسترسی root نداری و build شکست می‌خورد.
+2. در Environment این متغیر را اضافه کن:
+   PLAYWRIGHT_BROWSERS_PATH = /opt/render/project/src/.pw-browsers
+   با این متغیر، مرورگری که در build نصب می‌شود همان‌جایی می‌رود که ربات دنبالش می‌گردد. اگر این مرحله را انجام ندهی هم ربات کار می‌کند، ولی بعد از هر ری‌استارت مرورگر را از نو دانلود می‌کند.
+3. گزینه‌ی Manual Deploy و بعد Clear build cache & deploy را بزن.
+
+کد کامل bot.py
+
 # -*- coding: utf-8 -*-
 """
 ╔══════════════════════════════════════════════════════════════════╗
@@ -5,13 +30,13 @@
 ╚══════════════════════════════════════════════════════════════════╝
 
 فهرست بخش‌ها:
- [SECTION 1]  ایمپورت‌ها
+ [SECTION 1]  ایمپورت‌ها و مسیر مرورگر
  [SECTION 2]  تنظیمات و متغیرهای محیطی
  [SECTION 3]  آبجکت‌های اصلی
  [SECTION 4]  وب‌سرور Flask
  [SECTION 5]  ابزار تاریخ
  [SECTION 6]  دیتابیس
- [SECTION 7]  اسکرپر NAATI
+ [SECTION 7]  نصب خودکار مرورگر + اسکرپر NAATI
  [SECTION 8]  متن‌ها و کیبوردها
  [SECTION 9]  هندلرهای کاربر
  [SECTION 10] پنل ادمین
@@ -21,13 +46,20 @@
 """
 
 # ══════════════════════════════════════════════════════════════════
-# [SECTION 1] ایمپورت‌ها
+# [SECTION 1] ایمپورت‌ها و مسیر مرورگر
+#   مسیر مرورگر باید قبل از ایمپورت Playwright تنظیم شود.
+#   Render فقط پوشه‌ی پروژه را در زمان اجرا نگه می‌دارد.
 # ══════════════════════════════════════════════════════════════════
+import os
+import sys
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", os.path.join(BASE_DIR, ".pw-browsers"))
+
 import asyncio
 import html
 import json
 import logging
-import os
 import re
 import sqlite3
 import threading
@@ -60,6 +92,7 @@ from aiogram.types import (
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logging.getLogger("werkzeug").setLevel(logging.ERROR)
+logging.info(f"PLAYWRIGHT_BROWSERS_PATH = {os.environ['PLAYWRIGHT_BROWSERS_PATH']}")
 
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 2] تنظیمات و متغیرهای محیطی
@@ -74,6 +107,7 @@ NAATI_URL         = "https://www.naati.com.au/test-date/"
 TEST_LABEL        = "Credentialed Community Language Test"
 LANGUAGE_LABEL    = "Persian"
 SCRAPE_TIMEOUT_MS = 45_000
+INSTALL_TIMEOUT   = 600  # حداکثر زمان نصب مرورگر (ثانیه)
 
 MAX_WATCHED_DATES  = 4
 MAX_LIST_ITEMS     = 30
@@ -101,7 +135,9 @@ dp  = Dispatcher(storage=MemoryStorage())
 
 background_tasks: set = set()
 sessions: dict = {}
-scrape_lock = asyncio.Lock()
+scrape_lock  = asyncio.Lock()
+install_lock = asyncio.Lock()
+_browser_installed = False
 
 def esc(value):
     return html.escape(str(value))
@@ -341,7 +377,7 @@ def register_error(chat_id):
     return count >= ERROR_LIMIT
 
 # ══════════════════════════════════════════════════════════════════
-# [SECTION 7] اسکرپر NAATI (Playwright)
+# [SECTION 7] نصب خودکار مرورگر + اسکرپر NAATI (Playwright)
 # ══════════════════════════════════════════════════════════════════
 class ScrapeError(Exception):
     def __init__(self, kind, detail):
@@ -353,30 +389,87 @@ SCRAPE_ERROR_HINTS = {
     "timeout":   "سایت NAATI در زمان مقرر پاسخ نداد.",
     "network":   "ارتباط با مرورگر یا سایت NAATI برقرار نشد.",
     "structure": "ساختار صفحه‌ی NAATI تغییر کرده یا جدول تاریخ‌ها خالی است.",
+    "browser":   "مرورگر سرور در حال آماده‌سازی است. چند دقیقه‌ی دیگر دوباره تلاش کنید.",
     "unknown":   "خطای نامشخص در دریافت اطلاعات.",
 }
+
+async def ensure_browser_installed(force=False):
+    """
+    اگر Chromium نصب نباشد، با همان نسخه‌ی Playwright نصبش می‌کند.
+    اگر از قبل نصب باشد، دستور در چند ثانیه تمام می‌شود.
+    """
+    global _browser_installed
+    async with install_lock:
+        if _browser_installed and not force:
+            return True
+        logging.info("Installing / verifying Playwright Chromium ...")
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "playwright", "install", "chromium",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        except Exception as err:
+            logging.error(f"could not start playwright install: {err}")
+            return False
+
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=INSTALL_TIMEOUT)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            logging.error("playwright install timed out")
+            return False
+
+        tail = (out or b"").decode("utf-8", "ignore")[-800:]
+        if proc.returncode == 0:
+            _browser_installed = True
+            logging.info("Chromium is ready.")
+            return True
+        logging.error(f"playwright install failed (code {proc.returncode}): {tail}")
+        return False
 
 class BrowserManager:
     def __init__(self):
         self._pw      = None
         self._browser = None
 
+    async def _launch(self):
+        return await self._pw.chromium.launch(
+            headless=True,
+            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        )
+
     async def get(self):
         if self._browser and self._browser.is_connected():
             return self._browser
         if self._pw is None:
             self._pw = await async_playwright().start()
-        self._browser = await self._pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-        )
+        try:
+            self._browser = await self._launch()
+        except PlaywrightError as err:
+            if "Executable doesn't exist" not in str(err):
+                raise
+            logging.warning("Chromium missing; installing now ...")
+            ok = await ensure_browser_installed(force=True)
+            if not ok:
+                raise ScrapeError("browser", "نصب مرورگر ناموفق بود") from err
+            self._browser = await self._launch()
         return self._browser
 
     async def close(self):
-        if self._browser:
-            await self._browser.close()
-        if self._pw:
-            await self._pw.stop()
+        try:
+            if self._browser:
+                await self._browser.close()
+        except Exception:
+            pass
+        try:
+            if self._pw:
+                await self._pw.stop()
+        except Exception:
+            pass
 
 browser_mgr = BrowserManager()
 
@@ -398,6 +491,8 @@ async def fetch_naati_dates():
         try:
             browser = await browser_mgr.get()
             context = await browser.new_context()
+        except ScrapeError:
+            raise
         except Exception as err:
             raise ScrapeError("network", err) from err
 
@@ -441,7 +536,10 @@ async def fetch_naati_dates():
         except Exception as err:
             raise ScrapeError("unknown", err) from err
         finally:
-            await context.close()
+            try:
+                await context.close()
+            except Exception:
+                pass
 
 def scrape_error_text(err):
     return (
@@ -980,6 +1078,12 @@ async def on_error(event: ErrorEvent):
 # ══════════════════════════════════════════════════════════════════
 # [SECTION 13] نقطه شروع برنامه
 # ══════════════════════════════════════════════════════════════════
+def _start_task(coro):
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return task
+
 async def main():
     init_db()
     threading.Thread(target=run_flask, daemon=True).start()
@@ -987,9 +1091,9 @@ async def main():
 
     await bot.delete_webhook(drop_pending_updates=True)
 
-    task = asyncio.create_task(monitor_loop())
-    background_tasks.add(task)
-    task.add_done_callback(background_tasks.discard)
+    # نصب/بررسی مرورگر در پس‌زمینه؛ ربات همزمان به پیام‌ها جواب می‌دهد
+    _start_task(ensure_browser_installed())
+    _start_task(monitor_loop())
 
     try:
         await dp.start_polling(bot)
